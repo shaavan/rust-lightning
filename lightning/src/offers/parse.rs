@@ -180,6 +180,8 @@ pub enum Bolt12SemanticError {
 	InvalidCurrencyCode,
 	/// An amount was provided but was not sufficient in value.
 	InsufficientAmount,
+	/// An amount was provided but exceeded the acceptable value.
+	ExcessiveAmount,
 	/// The requested amount exceeds the aggregate outbound capacity of open channels.
 	InsufficientLiquidity,
 	/// An amount was provided but was not expected.
