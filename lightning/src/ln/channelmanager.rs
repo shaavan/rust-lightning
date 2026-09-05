@@ -3081,6 +3081,17 @@ pub struct ChannelManager<
 	#[cfg(not(test))]
 	flow: OffersMessageFlow<MR, L>,
 
+	/// Makes invoice refreshes take turns. Each refresh reads the available peers and channels,
+	/// builds invoices, and queues them to be sent before the next refresh starts.
+	/// Otherwise, the operating system could stop running a refresh's thread after it reads the
+	/// channels. Another thread could then close a channel and queue a corrected invoice. When the
+	/// first thread resumes, it could queue an invoice using the closed channel after the corrected
+	/// invoice, making the outdated channel details appear newer.
+	///
+	/// Acquire this lock without holding peer, channel, or offer-cache locks, since refreshing
+	/// invoices needs to acquire those locks.
+	static_invoice_refresh_lock: Mutex<()>,
+
 	#[cfg(any(test, feature = "_test_utils"))]
 	pub(super) best_block: RwLock<BlockLocator>,
 	#[cfg(not(any(test, feature = "_test_utils")))]
@@ -4140,6 +4151,7 @@ impl<
 			tx_broadcaster,
 			router,
 			flow,
+			static_invoice_refresh_lock: Mutex::new(()),
 
 			best_block: RwLock::new(params.best_block),
 
@@ -4952,6 +4964,11 @@ impl<
 				));
 			}
 		}
+
+		// Static invoices may still reference the closed channel. Refresh them immediately after
+		// removing the channel so subsequent payments use current blinded payment paths.
+		self.force_refresh_static_invoices();
+
 		for (err, counterparty_node_id) in shutdown_results.drain(..) {
 			let _ = self.handle_error(err, counterparty_node_id);
 		}
@@ -6413,7 +6430,30 @@ impl<
 		)
 	}
 
+	/// Updates all cached invoices to use the available peers and channels, then queues them to be sent.
+	/// Takes the refresh lock before reading peers and channels, and holds it until the invoices are
+	/// queued. This ensures a delayed refresh cannot queue an invoice using a closed channel after
+	/// another refresh has already queued an invoice with that channel removed.
+	fn force_refresh_static_invoices(&self) {
+		let _refresh_guard = self.static_invoice_refresh_lock.lock().unwrap();
+		let peers = self.get_peers_for_blinded_path();
+		let channels = self.list_usable_channels();
+		let router = &self.router;
+
+		self.flow.check_refresh_static_invoices(peers, channels, router, true)
+	}
+
+	fn request_static_invoice_refresh(&self, channel_id: ChannelId) {
+		if self.flow.request_static_invoice_refresh(channel_id) {
+			self.force_refresh_static_invoices();
+		}
+	}
+
 	fn check_refresh_async_receive_offer_cache(&self, timer_tick_occurred: bool) {
+		// Make timer and immediate refreshes take turns, from reading channels until invoices are
+		// queued. Otherwise, a delayed timer could queue an invoice using a closed channel after
+		// the immediate refresh has already queued an invoice with that channel removed.
+		let _refresh_guard = self.static_invoice_refresh_lock.lock().unwrap();
 		let peers = self.get_peers_for_blinded_path();
 		let channels = self.list_usable_channels();
 		let router = &self.router;
@@ -18195,8 +18235,21 @@ impl<
 
 	fn handle_channel_update(&self, counterparty_node_id: PublicKey, msg: &msgs::ChannelUpdate) {
 		PersistenceNotifierGuard::optionally_notify(self, || {
+			let channel_id = self
+				.short_to_chan_info
+				.read()
+				.unwrap()
+				.get(&msg.contents.short_channel_id)
+				.map(|(_, channel_id)| *channel_id);
 			let res = self.internal_channel_update(&counterparty_node_id, msg);
 			if let Ok(persist) = self.handle_error(res, counterparty_node_id) {
+				if persist == NotifyOption::DoPersist {
+					// Static invoices include forwarding parameters. Refresh immediately after an accepted,
+					// changed update so payments do not use stale blinded paths.
+					if let Some(channel_id) = channel_id {
+						self.request_static_invoice_refresh(channel_id);
+					}
+				}
 				persist
 			} else {
 				NotifyOption::DoPersist
@@ -21740,6 +21793,7 @@ impl<
 			tx_broadcaster: args.tx_broadcaster,
 			router: args.router,
 			flow,
+			static_invoice_refresh_lock: Mutex::new(()),
 
 			best_block: RwLock::new(best_block),
 
