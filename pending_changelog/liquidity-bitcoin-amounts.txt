@@ -1,0 +1,6 @@
+# API Updates
+
+ * Satoshi-denominated fields in the LSPS1 message types now use
+   `bitcoin::Amount`, and their Rust field names omit the `_sat` suffix.
+   JSON messages retain the spec-defined `_sat` names and decimal strings.
+   Persisted TLV encodings remain compatible.

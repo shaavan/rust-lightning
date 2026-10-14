@@ -932,32 +932,26 @@ where
 	}
 }
 
-fn check_range(min: u64, max: u64, value: u64) -> bool {
+fn check_range<T: PartialOrd>(min: T, max: T, value: T) -> bool {
 	(value >= min) && (value <= max)
 }
 
 fn is_valid(order: &LSPS1OrderParams, options: &LSPS1Options) -> bool {
-	let channel_balance_sat = match order.lsp_balance_sat.checked_add(order.client_balance_sat) {
+	let channel_balance = match order.lsp_balance.checked_add(order.client_balance) {
 		Some(sum) => sum,
 		None => return false,
 	};
 
 	check_range(
-		options.min_initial_client_balance_sat,
-		options.max_initial_client_balance_sat,
-		order.client_balance_sat,
+		options.min_initial_client_balance,
+		options.max_initial_client_balance,
+		order.client_balance,
 	) && check_range(
-		options.min_initial_lsp_balance_sat,
-		options.max_initial_lsp_balance_sat,
-		order.lsp_balance_sat,
-	) && check_range(
-		1,
-		options.max_channel_expiry_blocks.into(),
-		order.channel_expiry_blocks.into(),
-	) && check_range(
-		options.min_channel_balance_sat,
-		options.max_channel_balance_sat,
-		channel_balance_sat,
-	) && order.required_channel_confirmations >= options.min_required_channel_confirmations
+		options.min_initial_lsp_balance,
+		options.max_initial_lsp_balance,
+		order.lsp_balance,
+	) && check_range(1, options.max_channel_expiry_blocks, order.channel_expiry_blocks)
+		&& check_range(options.min_channel_balance, options.max_channel_balance, channel_balance)
+		&& order.required_channel_confirmations >= options.min_required_channel_confirmations
 		&& order.funding_confirms_within_blocks >= options.min_funding_confirms_within_blocks
 }

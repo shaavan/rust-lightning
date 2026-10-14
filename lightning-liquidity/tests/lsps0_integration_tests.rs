@@ -4,6 +4,8 @@ mod common;
 
 use common::{create_service_and_client_nodes, get_lsps_message, LSPSNodes};
 
+use bitcoin::Amount;
+
 use lightning_liquidity::events::LiquidityEvent;
 use lightning_liquidity::lsps0::event::LSPS0ClientEvent;
 use lightning_liquidity::lsps1::client::LSPS1ClientConfig;
@@ -38,12 +40,12 @@ fn list_protocols_integration_test() {
 			min_funding_confirms_within_blocks: 6,
 			supports_zero_channel_reserve: true,
 			max_channel_expiry_blocks: 144,
-			min_initial_client_balance_sat: 10_000_000,
-			max_initial_client_balance_sat: 100_000_000,
-			min_initial_lsp_balance_sat: 100_000,
-			max_initial_lsp_balance_sat: 100_000_000,
-			min_channel_balance_sat: 100_000,
-			max_channel_balance_sat: 100_000_000,
+			min_initial_client_balance: Amount::from_sat(10_000_000),
+			max_initial_client_balance: Amount::from_sat(100_000_000),
+			min_initial_lsp_balance: Amount::from_sat(100_000),
+			max_initial_lsp_balance: Amount::from_sat(100_000_000),
+			min_channel_balance: Amount::from_sat(100_000),
+			max_channel_balance: Amount::from_sat(100_000_000),
 		};
 		LSPS1ServiceConfig { supported_options }
 	};

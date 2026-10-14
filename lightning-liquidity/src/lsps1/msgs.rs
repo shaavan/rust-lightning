@@ -14,11 +14,11 @@ use alloc::string::String;
 use core::convert::TryFrom;
 
 use crate::lsps0::ser::{
-	string_amount, string_offer, u32_fee_rate, unchecked_address, unchecked_address_option,
+	string_offer, string_sat_amount, u32_fee_rate, unchecked_address, unchecked_address_option,
 	LSPSDateTime, LSPSMessage, LSPSRequestId, LSPSResponseError,
 };
 
-use bitcoin::{Address, FeeRate, OutPoint};
+use bitcoin::{Address, Amount, FeeRate, OutPoint};
 use lightning::offers::offer::Offer;
 use lightning::util::ser::{Readable, Writeable};
 use lightning::{impl_ser_tlv_based, impl_ser_tlv_based_enum};
@@ -77,23 +77,23 @@ pub struct LSPS1Options {
 	/// The maximum number of blocks a channel can be leased for.
 	pub max_channel_expiry_blocks: u32,
 	/// The minimum number of satoshi that the client MUST request.
-	#[serde(with = "string_amount")]
-	pub min_initial_client_balance_sat: u64,
+	#[serde(rename = "min_initial_client_balance_sat", with = "string_sat_amount")]
+	pub min_initial_client_balance: Amount,
 	/// The maximum number of satoshi that the client MUST request.
-	#[serde(with = "string_amount")]
-	pub max_initial_client_balance_sat: u64,
+	#[serde(rename = "max_initial_client_balance_sat", with = "string_sat_amount")]
+	pub max_initial_client_balance: Amount,
 	/// The minimum number of satoshi that the LSP will provide to the channel.
-	#[serde(with = "string_amount")]
-	pub min_initial_lsp_balance_sat: u64,
+	#[serde(rename = "min_initial_lsp_balance_sat", with = "string_sat_amount")]
+	pub min_initial_lsp_balance: Amount,
 	/// The maximum number of satoshi that the LSP will provide to the channel.
-	#[serde(with = "string_amount")]
-	pub max_initial_lsp_balance_sat: u64,
+	#[serde(rename = "max_initial_lsp_balance_sat", with = "string_sat_amount")]
+	pub max_initial_lsp_balance: Amount,
 	/// The minimal channel size.
-	#[serde(with = "string_amount")]
-	pub min_channel_balance_sat: u64,
+	#[serde(rename = "min_channel_balance_sat", with = "string_sat_amount")]
+	pub min_channel_balance: Amount,
 	/// The maximal channel size.
-	#[serde(with = "string_amount")]
-	pub max_channel_balance_sat: u64,
+	#[serde(rename = "max_channel_balance_sat", with = "string_sat_amount")]
+	pub max_channel_balance: Amount,
 }
 
 /// A response to a [`LSPS1GetInfoRequest`].
@@ -125,14 +125,14 @@ pub struct LSPS1CreateOrderRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LSPS1OrderParams {
 	/// Indicates how many satoshi the LSP will provide on their side.
-	#[serde(with = "string_amount")]
-	pub lsp_balance_sat: u64,
+	#[serde(rename = "lsp_balance_sat", with = "string_sat_amount")]
+	pub lsp_balance: Amount,
 	/// Indicates how many satoshi the client will provide on their side.
 	///
 	/// The client sends these funds to the LSP, who will push them back to the client upon opening
 	/// the channel.
-	#[serde(with = "string_amount")]
-	pub client_balance_sat: u64,
+	#[serde(rename = "client_balance_sat", with = "string_sat_amount")]
+	pub client_balance: Amount,
 	/// The number of confirmations the funding tx must have before the LSP sends `channel_ready`.
 	pub required_channel_confirmations: u16,
 	/// The maximum number of blocks the client wants to wait until the funding transaction is confirmed.
@@ -146,8 +146,8 @@ pub struct LSPS1OrderParams {
 }
 
 impl_ser_tlv_based!(LSPS1OrderParams, {
-	(0, lsp_balance_sat, required),
-	(2, client_balance_sat, required),
+	(0, lsp_balance, required),
+	(2, client_balance, required),
 	(4, required_channel_confirmations, required),
 	(6, funding_confirms_within_blocks, required),
 	(8, channel_expiry_blocks, required),
@@ -216,11 +216,11 @@ pub struct LSPS1Bolt11PaymentInfo {
 	/// The datetime when the payment option expires.
 	pub expires_at: LSPSDateTime,
 	/// The total fee the LSP will charge to open this channel in satoshi.
-	#[serde(with = "string_amount")]
-	pub fee_total_sat: u64,
+	#[serde(rename = "fee_total_sat", with = "string_sat_amount")]
+	pub fee_total: Amount,
 	/// The amount the client needs to pay to have the requested channel openend.
-	#[serde(with = "string_amount")]
-	pub order_total_sat: u64,
+	#[serde(rename = "order_total_sat", with = "string_sat_amount")]
+	pub order_total: Amount,
 	/// A BOLT11 invoice the client can pay to have to channel opened.
 	pub invoice: Bolt11Invoice,
 }
@@ -228,8 +228,8 @@ pub struct LSPS1Bolt11PaymentInfo {
 impl_ser_tlv_based!(LSPS1Bolt11PaymentInfo, {
 	(0, state, required),
 	(2, expires_at, required),
-	(4, fee_total_sat, required),
-	(6, order_total_sat, required),
+	(4, fee_total, required),
+	(6, order_total, required),
 	(8, invoice, required),
 });
 
@@ -241,11 +241,11 @@ pub struct LSPS1Bolt12PaymentInfo {
 	/// The datetime when the payment option expires.
 	pub expires_at: LSPSDateTime,
 	/// The total fee the LSP will charge to open this channel in satoshi.
-	#[serde(with = "string_amount")]
-	pub fee_total_sat: u64,
+	#[serde(rename = "fee_total_sat", with = "string_sat_amount")]
+	pub fee_total: Amount,
 	/// The amount the client needs to pay to have the requested channel openend.
-	#[serde(with = "string_amount")]
-	pub order_total_sat: u64,
+	#[serde(rename = "order_total_sat", with = "string_sat_amount")]
+	pub order_total: Amount,
 	/// A BOLT12 offer the client can pay to have to channel opened.
 	#[serde(with = "string_offer")]
 	pub offer: Offer,
@@ -254,8 +254,8 @@ pub struct LSPS1Bolt12PaymentInfo {
 impl_ser_tlv_based!(LSPS1Bolt12PaymentInfo, {
 	(0, state, required),
 	(2, expires_at, required),
-	(4, fee_total_sat, required),
-	(6, order_total_sat, required),
+	(4, fee_total, required),
+	(6, order_total, required),
 	(8, offer, required),
 });
 
@@ -267,12 +267,12 @@ pub struct LSPS1OnchainPaymentInfo {
 	/// The datetime when the payment option expires.
 	pub expires_at: LSPSDateTime,
 	/// The total fee the LSP will charge to open this channel in satoshi.
-	#[serde(with = "string_amount")]
-	pub fee_total_sat: u64,
+	#[serde(rename = "fee_total_sat", with = "string_sat_amount")]
+	pub fee_total: Amount,
 	/// The amount the client needs to pay to have the requested channel openend.
-	#[serde(with = "string_amount")]
-	pub order_total_sat: u64,
-	/// An on-chain address the client can send [`Self::order_total_sat`] to to have the channel
+	#[serde(rename = "order_total_sat", with = "string_sat_amount")]
+	pub order_total: Amount,
+	/// An on-chain address the client can send [`Self::order_total`] to to have the channel
 	/// opened.
 	#[serde(with = "unchecked_address")]
 	pub address: Address,
@@ -293,8 +293,8 @@ pub struct LSPS1OnchainPaymentInfo {
 impl_ser_tlv_based!(LSPS1OnchainPaymentInfo, {
 	(0, state, required),
 	(2, expires_at, required),
-	(4, fee_total_sat, required),
-	(6, order_total_sat, required),
+	(4, fee_total, required),
+	(6, order_total, required),
 	(8, address, required),
 	(10, min_onchain_payment_confirmations, option),
 	(12, min_fee_for_0conf, required),
@@ -416,6 +416,45 @@ impl From<LSPS1Message> for LSPSMessage {
 mod tests {
 	use super::*;
 	use crate::alloc::string::ToString;
+	use lightning::util::ser::BigSize;
+
+	fn assert_json_roundtrip<T>(json: &str) -> T
+	where
+		T: serde::de::DeserializeOwned + Serialize,
+	{
+		let value = serde_json::from_str(json).unwrap();
+		assert_eq!(
+			serde_json::to_value(&value).unwrap(),
+			serde_json::from_str::<serde_json::Value>(json).unwrap()
+		);
+		value
+	}
+
+	fn assert_tlv_amounts<T>(value: &T, expected_amounts: &[(u64, u64)])
+	where
+		T: Writeable + Readable + PartialEq + core::fmt::Debug,
+	{
+		let encoded = value.encode();
+		let mut reader = encoded.as_slice();
+		assert_eq!(&T::read(&mut reader).unwrap(), value);
+		assert!(reader.is_empty());
+
+		let mut reader = encoded.as_slice();
+		let length: BigSize = Readable::read(&mut reader).unwrap();
+		assert_eq!(length.0, reader.len() as u64);
+		let mut amounts_found = 0;
+		while !reader.is_empty() {
+			let field: BigSize = Readable::read(&mut reader).unwrap();
+			let length: BigSize = Readable::read(&mut reader).unwrap();
+			let (bytes, remaining) = reader.split_at(length.0 as usize);
+			if let Some((_, amount_sat)) = expected_amounts.iter().find(|(id, _)| *id == field.0) {
+				assert_eq!(bytes, amount_sat.to_be_bytes());
+				amounts_found += 1;
+			}
+			reader = remaining;
+		}
+		assert_eq!(amounts_found, expected_amounts.len());
+	}
 
 	#[test]
 	fn options_supported_serialization() {
@@ -423,24 +462,24 @@ mod tests {
 		let min_funding_confirms_within_blocks = 6;
 		let supports_zero_channel_reserve = true;
 		let max_channel_expiry_blocks = 144;
-		let min_initial_client_balance_sat = 10_000_000;
-		let max_initial_client_balance_sat = 100_000_000;
-		let min_initial_lsp_balance_sat = 100_000;
-		let max_initial_lsp_balance_sat = 100_000_000;
-		let min_channel_balance_sat = 100_000;
-		let max_channel_balance_sat = 100_000_000;
+		let min_initial_client_balance = Amount::from_sat(10_000_000);
+		let max_initial_client_balance = Amount::from_sat(100_000_000);
+		let min_initial_lsp_balance = Amount::from_sat(100_000);
+		let max_initial_lsp_balance = Amount::from_sat(100_000_000);
+		let min_channel_balance = Amount::from_sat(100_000);
+		let max_channel_balance = Amount::from_sat(100_000_000);
 
 		let options_supported = LSPS1Options {
 			min_required_channel_confirmations,
 			min_funding_confirms_within_blocks,
 			supports_zero_channel_reserve,
 			max_channel_expiry_blocks,
-			min_initial_client_balance_sat,
-			max_initial_client_balance_sat,
-			min_initial_lsp_balance_sat,
-			max_initial_lsp_balance_sat,
-			min_channel_balance_sat,
-			max_channel_balance_sat,
+			min_initial_client_balance,
+			max_initial_client_balance,
+			min_initial_lsp_balance,
+			max_initial_lsp_balance,
+			min_channel_balance,
+			max_channel_balance,
 		};
 
 		let json_str = r#"{"max_channel_balance_sat":"100000000","max_channel_expiry_blocks":144,"max_initial_client_balance_sat":"100000000","max_initial_lsp_balance_sat":"100000000","min_channel_balance_sat":"100000","min_funding_confirms_within_blocks":6,"min_initial_client_balance_sat":"10000000","min_initial_lsp_balance_sat":"100000","min_required_channel_confirmations":0,"supports_zero_channel_reserve":true}"#;
@@ -467,7 +506,7 @@ mod tests {
 			"min_channel_balance_sat": "50000",
 			"max_channel_balance_sat": "100000000"
 		}"#;
-		let _get_info_response: LSPS1GetInfoResponse = serde_json::from_str(json_str).unwrap();
+		let _get_info_response: LSPS1GetInfoResponse = assert_json_roundtrip(json_str);
 
 		let json_str = r#"{
 			"lsp_balance_sat": "5000000",
@@ -479,8 +518,8 @@ mod tests {
 			"refund_onchain_address": "bc1qvmsy0f3yyes6z9jvddk8xqwznndmdwapvrc0xrmhd3vqj5rhdrrq6hz49h",
 			"announce_channel": true
 		}"#;
-		let _create_order_request: LSPS1CreateOrderRequest =
-			serde_json::from_str(json_str).unwrap();
+		let create_order_request: LSPS1CreateOrderRequest = assert_json_roundtrip(json_str);
+		assert_tlv_amounts(&create_order_request.order, &[(0, 5_000_000), (2, 2_000_000)]);
 
 		let json_str = r#"{
 			"state" : "EXPECT_PAYMENT",
@@ -489,7 +528,8 @@ mod tests {
 			"order_total_sat": "200888",
 			"invoice": "lnbc252u1p3aht9ysp580g4633gd2x9lc5al0wd8wx0mpn9748jeyz46kqjrpxn52uhfpjqpp5qgf67tcqmuqehzgjm8mzya90h73deafvr4m5705l5u5l4r05l8cqdpud3h8ymm4w3jhytnpwpczqmt0de6xsmre2pkxzm3qydmkzdjrdev9s7zhgfaqxqyjw5qcqpjrzjqt6xptnd85lpqnu2lefq4cx070v5cdwzh2xlvmdgnu7gqp4zvkus5zapryqqx9qqqyqqqqqqqqqqqcsq9q9qyysgqen77vu8xqjelum24hgjpgfdgfgx4q0nehhalcmuggt32japhjuksq9jv6eksjfnppm4hrzsgyxt8y8xacxut9qv3fpyetz8t7tsymygq8yzn05"
 		}"#;
-		let _bolt11_payment: LSPS1Bolt11PaymentInfo = serde_json::from_str(json_str).unwrap();
+		let bolt11_payment: LSPS1Bolt11PaymentInfo = assert_json_roundtrip(json_str);
+		assert_tlv_amounts(&bolt11_payment, &[(4, 8888), (6, 200888)]);
 
 		let json_str = r#"{
 			"state" : "EXPECT_PAYMENT",
@@ -498,7 +538,8 @@ mod tests {
 			"order_total_sat": "200888",
 			"offer": "lno1qgsqvgnwgcg35z6ee2h3yczraddm72xrfua9uve2rlrm9deu7xyfzrcgqvp3pwq2q3shxerxzzfqyxdxxkjqxfpt9tz94zj79m4n99kwjddq92uqryuwsu4nt0t3lthfq02jzqla96dtkf4rew8edxw0p85swe89wd8ldekdl5j262n76qyl2qgzajm08clzr74z6ssy0qlvvp9f5kvrxf27yz4pcy99jge69kxu8ttsqt8gw8jsk5397zvvdf4lfd52paf73thcg6xf57xmvtdrwny5mn2r4jw2d5jzalqrq537mmt6u9qpqytzzql6zemrme07jqqwtza76lldcj9wgc0ccd4d2w584cdcx6szsuupvy"
 		}"#;
-		let _bolt11_payment: LSPS1Bolt12PaymentInfo = serde_json::from_str(json_str).unwrap();
+		let bolt12_payment: LSPS1Bolt12PaymentInfo = assert_json_roundtrip(json_str);
+		assert_tlv_amounts(&bolt12_payment, &[(4, 8888), (6, 200888)]);
 
 		let json_str = r#"{
 			"state": "EXPECT_PAYMENT",
@@ -509,7 +550,8 @@ mod tests {
 			"min_onchain_payment_confirmations": 1,
 			"min_fee_for_0conf": 253
 		}"#;
-		let _onchain_payment: LSPS1OnchainPaymentInfo = serde_json::from_str(json_str).unwrap();
+		let onchain_payment: LSPS1OnchainPaymentInfo = assert_json_roundtrip(json_str);
+		assert_tlv_amounts(&onchain_payment, &[(4, 9999), (6, 200999)]);
 
 		let json_str = r#"{
 			"bolt11": {
@@ -580,8 +622,7 @@ mod tests {
 			},
 			"channel": null
 		}"#;
-		let create_order_response: LSPS1CreateOrderResponse =
-			serde_json::from_str(json_str).unwrap();
+		let create_order_response: LSPS1CreateOrderResponse = assert_json_roundtrip(json_str);
 		assert!(create_order_response.payment.bolt11.is_some());
 		assert!(create_order_response.payment.bolt12.is_some());
 		assert!(create_order_response.payment.onchain.is_some());

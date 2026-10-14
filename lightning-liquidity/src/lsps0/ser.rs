@@ -847,6 +847,25 @@ pub(crate) mod string_amount {
 	}
 }
 
+pub(crate) mod string_sat_amount {
+	use bitcoin::Amount;
+	use serde::{Deserializer, Serializer};
+
+	pub(crate) fn serialize<S>(amount: &Amount, serializer: S) -> Result<S::Ok, S::Error>
+	where
+		S: Serializer,
+	{
+		super::string_amount::serialize(&amount.to_sat(), serializer)
+	}
+
+	pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Amount, D::Error>
+	where
+		D: Deserializer<'de>,
+	{
+		super::string_amount::deserialize(deserializer).map(Amount::from_sat)
+	}
+}
+
 pub(crate) mod string_amount_option {
 	use alloc::string::{String, ToString};
 	use core::str::FromStr;

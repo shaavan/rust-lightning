@@ -25,7 +25,7 @@ use lightning::ln::functional_test_utils::{
 use lightning::util::test_utils::{TestBroadcaster, TestStore};
 
 use bitcoin::secp256k1::PublicKey;
-use bitcoin::{Address, Network, OutPoint};
+use bitcoin::{Address, Amount, Network, OutPoint};
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -98,12 +98,12 @@ fn lsps1_happy_path() {
 		min_funding_confirms_within_blocks: 6,
 		supports_zero_channel_reserve: true,
 		max_channel_expiry_blocks: 144,
-		min_initial_client_balance_sat: 10_000_000,
-		max_initial_client_balance_sat: 100_000_000,
-		min_initial_lsp_balance_sat: 100_000,
-		max_initial_lsp_balance_sat: 100_000_000,
-		min_channel_balance_sat: 100_000,
-		max_channel_balance_sat: 100_000_000,
+		min_initial_client_balance: Amount::from_sat(10_000_000),
+		max_initial_client_balance: Amount::from_sat(100_000_000),
+		min_initial_lsp_balance: Amount::from_sat(100_000),
+		max_initial_lsp_balance: Amount::from_sat(100_000_000),
+		min_channel_balance: Amount::from_sat(100_000),
+		max_channel_balance: Amount::from_sat(100_000_000),
 	};
 
 	let LSPSNodes { service_node, client_node } =
@@ -140,8 +140,8 @@ fn lsps1_happy_path() {
 	}
 
 	let order_params = LSPS1OrderParams {
-		lsp_balance_sat: 100_000,
-		client_balance_sat: 10_000_000,
+		lsp_balance: Amount::from_sat(100_000),
+		client_balance: Amount::from_sat(10_000_000),
 		required_channel_confirmations: 0,
 		funding_confirms_within_blocks: 6,
 		channel_expiry_blocks: 144,
@@ -277,12 +277,12 @@ fn lsps1_service_handler_persistence_across_restarts() {
 		min_funding_confirms_within_blocks: 6,
 		supports_zero_channel_reserve: true,
 		max_channel_expiry_blocks: 144,
-		min_initial_client_balance_sat: 10_000_000,
-		max_initial_client_balance_sat: 100_000_000,
-		min_initial_lsp_balance_sat: 100_000,
-		max_initial_lsp_balance_sat: 100_000_000,
-		min_channel_balance_sat: 100_000,
-		max_channel_balance_sat: 100_000_000,
+		min_initial_client_balance: Amount::from_sat(10_000_000),
+		max_initial_client_balance: Amount::from_sat(100_000_000),
+		min_initial_lsp_balance: Amount::from_sat(100_000),
+		max_initial_lsp_balance: Amount::from_sat(100_000_000),
+		min_channel_balance: Amount::from_sat(100_000),
+		max_channel_balance: Amount::from_sat(100_000_000),
 	};
 
 	let service_config = LiquidityServiceConfig {
@@ -336,8 +336,8 @@ fn lsps1_service_handler_persistence_across_restarts() {
 
 		// Create an order to establish persistent state
 		order_params = LSPS1OrderParams {
-			lsp_balance_sat: 100_000,
-			client_balance_sat: 10_000_000,
+			lsp_balance: Amount::from_sat(100_000),
+			client_balance: Amount::from_sat(10_000_000),
 			required_channel_confirmations: 0,
 			funding_confirms_within_blocks: 6,
 			channel_expiry_blocks: 144,
@@ -521,12 +521,12 @@ fn lsps1_invalid_token_error() {
 		min_funding_confirms_within_blocks: 6,
 		supports_zero_channel_reserve: true,
 		max_channel_expiry_blocks: 144,
-		min_initial_client_balance_sat: 10_000_000,
-		max_initial_client_balance_sat: 100_000_000,
-		min_initial_lsp_balance_sat: 100_000,
-		max_initial_lsp_balance_sat: 100_000_000,
-		min_channel_balance_sat: 100_000,
-		max_channel_balance_sat: 100_000_000,
+		min_initial_client_balance: Amount::from_sat(10_000_000),
+		max_initial_client_balance: Amount::from_sat(100_000_000),
+		min_initial_lsp_balance: Amount::from_sat(100_000),
+		max_initial_lsp_balance: Amount::from_sat(100_000_000),
+		min_channel_balance: Amount::from_sat(100_000),
+		max_channel_balance: Amount::from_sat(100_000_000),
 	};
 
 	let LSPSNodes { service_node, client_node } =
@@ -538,8 +538,8 @@ fn lsps1_invalid_token_error() {
 
 	// Create an order with an invalid token
 	let order_params = LSPS1OrderParams {
-		lsp_balance_sat: 100_000,
-		client_balance_sat: 10_000_000,
+		lsp_balance: Amount::from_sat(100_000),
+		client_balance: Amount::from_sat(10_000_000),
 		required_channel_confirmations: 0,
 		funding_confirms_within_blocks: 6,
 		channel_expiry_blocks: 144,
@@ -620,12 +620,12 @@ fn lsps1_order_state_transitions() {
 		min_funding_confirms_within_blocks: 6,
 		supports_zero_channel_reserve: true,
 		max_channel_expiry_blocks: 144,
-		min_initial_client_balance_sat: 10_000_000,
-		max_initial_client_balance_sat: 100_000_000,
-		min_initial_lsp_balance_sat: 100_000,
-		max_initial_lsp_balance_sat: 100_000_000,
-		min_channel_balance_sat: 100_000,
-		max_channel_balance_sat: 100_000_000,
+		min_initial_client_balance: Amount::from_sat(10_000_000),
+		max_initial_client_balance: Amount::from_sat(100_000_000),
+		min_initial_lsp_balance: Amount::from_sat(100_000),
+		max_initial_lsp_balance: Amount::from_sat(100_000_000),
+		min_channel_balance: Amount::from_sat(100_000),
+		max_channel_balance: Amount::from_sat(100_000_000),
 	};
 
 	let LSPSNodes { service_node, client_node } =
@@ -637,8 +637,8 @@ fn lsps1_order_state_transitions() {
 
 	// Create an order
 	let order_params = LSPS1OrderParams {
-		lsp_balance_sat: 100_000,
-		client_balance_sat: 10_000_000,
+		lsp_balance: Amount::from_sat(100_000),
+		client_balance: Amount::from_sat(10_000_000),
 		required_channel_confirmations: 0,
 		funding_confirms_within_blocks: 6,
 		channel_expiry_blocks: 144,
@@ -780,12 +780,12 @@ fn lsps1_order_failed_and_refunded() {
 		min_funding_confirms_within_blocks: 6,
 		supports_zero_channel_reserve: true,
 		max_channel_expiry_blocks: 144,
-		min_initial_client_balance_sat: 10_000_000,
-		max_initial_client_balance_sat: 100_000_000,
-		min_initial_lsp_balance_sat: 100_000,
-		max_initial_lsp_balance_sat: 100_000_000,
-		min_channel_balance_sat: 100_000,
-		max_channel_balance_sat: 100_000_000,
+		min_initial_client_balance: Amount::from_sat(10_000_000),
+		max_initial_client_balance: Amount::from_sat(100_000_000),
+		min_initial_lsp_balance: Amount::from_sat(100_000),
+		max_initial_lsp_balance: Amount::from_sat(100_000_000),
+		min_channel_balance: Amount::from_sat(100_000),
+		max_channel_balance: Amount::from_sat(100_000_000),
 	};
 
 	let LSPSNodes { service_node, client_node } =
@@ -797,8 +797,8 @@ fn lsps1_order_failed_and_refunded() {
 
 	// Create an order
 	let order_params = LSPS1OrderParams {
-		lsp_balance_sat: 100_000,
-		client_balance_sat: 10_000_000,
+		lsp_balance: Amount::from_sat(100_000),
+		client_balance: Amount::from_sat(10_000_000),
 		required_channel_confirmations: 0,
 		funding_confirms_within_blocks: 6,
 		channel_expiry_blocks: 144,
@@ -907,12 +907,12 @@ fn lsps1_expired_orders_are_pruned_and_not_persisted() {
 		min_funding_confirms_within_blocks: 6,
 		supports_zero_channel_reserve: true,
 		max_channel_expiry_blocks: 144,
-		min_initial_client_balance_sat: 10_000_000,
-		max_initial_client_balance_sat: 100_000_000,
-		min_initial_lsp_balance_sat: 100_000,
-		max_initial_lsp_balance_sat: 100_000_000,
-		min_channel_balance_sat: 100_000,
-		max_channel_balance_sat: 100_000_000,
+		min_initial_client_balance: Amount::from_sat(10_000_000),
+		max_initial_client_balance: Amount::from_sat(100_000_000),
+		min_initial_lsp_balance: Amount::from_sat(100_000),
+		max_initial_lsp_balance: Amount::from_sat(100_000_000),
+		min_channel_balance: Amount::from_sat(100_000),
+		max_channel_balance: Amount::from_sat(100_000_000),
 	};
 
 	let service_config = LiquidityServiceConfig {
@@ -946,8 +946,8 @@ fn lsps1_expired_orders_are_pruned_and_not_persisted() {
 
 		// Create an order
 		let order_params = LSPS1OrderParams {
-			lsp_balance_sat: 100_000,
-			client_balance_sat: 10_000_000,
+			lsp_balance: Amount::from_sat(100_000),
+			client_balance: Amount::from_sat(10_000_000),
 			required_channel_confirmations: 0,
 			funding_confirms_within_blocks: 6,
 			channel_expiry_blocks: 144,
@@ -1154,12 +1154,12 @@ fn max_pending_requests_per_peer_rejected() {
 		min_funding_confirms_within_blocks: 6,
 		supports_zero_channel_reserve: true,
 		max_channel_expiry_blocks: 144,
-		min_initial_client_balance_sat: 10_000_000,
-		max_initial_client_balance_sat: 100_000_000,
-		min_initial_lsp_balance_sat: 100_000,
-		max_initial_lsp_balance_sat: 100_000_000,
-		min_channel_balance_sat: 100_000,
-		max_channel_balance_sat: 100_000_000,
+		min_initial_client_balance: Amount::from_sat(10_000_000),
+		max_initial_client_balance: Amount::from_sat(100_000_000),
+		min_initial_lsp_balance: Amount::from_sat(100_000),
+		max_initial_lsp_balance: Amount::from_sat(100_000_000),
+		min_channel_balance: Amount::from_sat(100_000),
+		max_channel_balance: Amount::from_sat(100_000_000),
 	};
 
 	let LSPSNodes { service_node, client_node } =
@@ -1169,8 +1169,8 @@ fn max_pending_requests_per_peer_rejected() {
 	let client_handler = client_node.liquidity_manager.lsps1_client_handler().unwrap();
 
 	let order_params = LSPS1OrderParams {
-		lsp_balance_sat: 100_000,
-		client_balance_sat: 10_000_000,
+		lsp_balance: Amount::from_sat(100_000),
+		client_balance: Amount::from_sat(10_000_000),
 		required_channel_confirmations: 0,
 		funding_confirms_within_blocks: 6,
 		channel_expiry_blocks: 144,

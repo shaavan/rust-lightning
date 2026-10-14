@@ -503,7 +503,7 @@ mod tests {
 	use crate::lsps0::ser::LSPSDateTime;
 	use crate::lsps1::msgs::{LSPS1Bolt11PaymentInfo, LSPS1OnchainPaymentInfo, LSPS1PaymentState};
 
-	use bitcoin::{Address, FeeRate, OutPoint};
+	use bitcoin::{Address, Amount, FeeRate, OutPoint};
 	use lightning_invoice::Bolt11Invoice;
 
 	use core::str::FromStr;
@@ -513,8 +513,8 @@ mod tests {
 		LSPS1Bolt11PaymentInfo {
 			state: LSPS1PaymentState::ExpectPayment,
 			expires_at: LSPSDateTime::from_str("2035-01-01T00:00:00Z").unwrap(),
-			fee_total_sat: 9999,
-			order_total_sat: 200999,
+			fee_total: Amount::from_sat(9999),
+			order_total: Amount::from_sat(200999),
 			invoice: Bolt11Invoice::from_str(invoice_str).unwrap(),
 		}
 	}
@@ -523,8 +523,8 @@ mod tests {
 		LSPS1OnchainPaymentInfo {
 			state: LSPS1PaymentState::ExpectPayment,
 			expires_at: LSPSDateTime::from_str("2035-01-01T00:00:00Z").unwrap(),
-			fee_total_sat: 9999,
-			order_total_sat: 200999,
+			fee_total: Amount::from_sat(9999),
+			order_total: Amount::from_sat(200999),
 			address: Address::from_str(
 				"bc1p5uvtaxzkjwvey2tfy49k5vtqfpjmrgm09cvs88ezyy8h2zv7jhas9tu4yr",
 			)
