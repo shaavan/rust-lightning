@@ -4,3 +4,9 @@
    `bitcoin::Amount`, and their Rust field names omit the `_sat` suffix.
    JSON messages retain the spec-defined `_sat` names and decimal strings.
    Persisted TLV encodings remain compatible.
+
+# Bug Fixes
+
+ * LSPS1 clients and services reject incoming amounts and combined channel
+   balances above Bitcoin's maximum supply before accepting orders or
+   forwarding successful responses to callers.

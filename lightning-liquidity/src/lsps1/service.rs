@@ -23,6 +23,7 @@ use super::msgs::{
 	LSPS1ChannelInfo, LSPS1CreateOrderRequest, LSPS1CreateOrderResponse, LSPS1GetInfoResponse,
 	LSPS1GetOrderRequest, LSPS1Message, LSPS1Options, LSPS1OrderId, LSPS1OrderParams,
 	LSPS1PaymentInfo, LSPS1PaymentState, LSPS1Request, LSPS1Response,
+	LSPS1_CREATE_ORDER_REQUEST_INVALID_PARAMS_ERROR_CODE,
 	LSPS1_CREATE_ORDER_REQUEST_OPTION_MISMATCH_ERROR_CODE,
 	LSPS1_CREATE_ORDER_REQUEST_UNRECOGNIZED_OR_STALE_TOKEN_ERROR_CODE,
 	LSPS1_GET_ORDER_REQUEST_ORDER_NOT_FOUND_ERROR_CODE,
@@ -299,6 +300,18 @@ where
 	) -> Result<(), LightningError> {
 		let mut message_queue_notifier = self.pending_messages.notifier();
 		let event_queue_notifier = self.pending_events.notifier();
+
+		if !params.order.amounts_within_max_money() {
+			let err = "Order balances exceed MAX_MONEY".to_string();
+			let response = LSPS1Response::CreateOrderError(LSPSResponseError {
+				code: LSPS1_CREATE_ORDER_REQUEST_INVALID_PARAMS_ERROR_CODE,
+				message: err.clone(),
+				data: None,
+			});
+			message_queue_notifier
+				.enqueue(counterparty_node_id, LSPS1Message::Response(request_id, response).into());
+			return Err(LightningError { err, action: ErrorAction::IgnoreAndLog(Level::Info) });
+		}
 
 		if !is_valid(&params.order, &self.config.supported_options) {
 			let response = LSPS1Response::CreateOrderError(LSPSResponseError {

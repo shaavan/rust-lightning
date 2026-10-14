@@ -9,6 +9,8 @@
 
 //! Contains the main bLIP-51 / LSPS1 client object, [`LSPS1ClientHandler`].
 
+use alloc::string::ToString;
+
 use super::event::LSPS1ClientEvent;
 use super::msgs::{
 	LSPS1CreateOrderRequest, LSPS1CreateOrderResponse, LSPS1GetInfoRequest, LSPS1GetInfoResponse,
@@ -18,7 +20,9 @@ use super::msgs::{
 use crate::message_queue::MessageQueue;
 
 use crate::events::EventQueue;
-use crate::lsps0::ser::{LSPSProtocolMessageHandler, LSPSRequestId, LSPSResponseError};
+use crate::lsps0::ser::{
+	LSPSProtocolMessageHandler, LSPSRequestId, LSPSResponseError, JSONRPC_INTERNAL_ERROR_ERROR_CODE,
+};
 use crate::prelude::{new_hash_map, HashMap, HashSet};
 use crate::sync::{Arc, Mutex, RwLock};
 
@@ -29,6 +33,14 @@ use lightning::util::persist::KVStore;
 
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::Address;
+
+fn invalid_amounts_error() -> LSPSResponseError {
+	LSPSResponseError {
+		code: JSONRPC_INTERNAL_ERROR_ERROR_CODE,
+		message: "LSP returned amounts exceeding MAX_MONEY".to_string(),
+		data: None,
+	}
+}
 
 /// Client-side configuration options for bLIP-51 / LSPS1 channel requests.
 #[derive(Clone, Debug)]
@@ -105,6 +117,14 @@ impl<ES: EntropySource, K: KVStore + Clone> LSPS1ClientHandler<ES, K> {
 		&self, request_id: LSPSRequestId, counterparty_node_id: &PublicKey,
 		result: LSPS1GetInfoResponse,
 	) -> Result<(), LightningError> {
+		if !result.options.amounts_within_max_money() {
+			return self.handle_get_info_error(
+				request_id,
+				counterparty_node_id,
+				invalid_amounts_error(),
+			);
+		}
+
 		let event_queue_notifier = self.pending_events.notifier();
 
 		let outer_state_lock = self.per_peer_state.write().unwrap();
@@ -216,6 +236,16 @@ impl<ES: EntropySource, K: KVStore + Clone> LSPS1ClientHandler<ES, K> {
 		&self, request_id: LSPSRequestId, counterparty_node_id: &PublicKey,
 		response: LSPS1CreateOrderResponse,
 	) -> Result<(), LightningError> {
+		if !response.order.amounts_within_max_money()
+			|| !response.payment.amounts_within_max_money()
+		{
+			return self.handle_create_order_error(
+				request_id,
+				counterparty_node_id,
+				invalid_amounts_error(),
+			);
+		}
+
 		let event_queue_notifier = self.pending_events.notifier();
 
 		let outer_state_lock = self.per_peer_state.read().unwrap();
@@ -334,6 +364,16 @@ impl<ES: EntropySource, K: KVStore + Clone> LSPS1ClientHandler<ES, K> {
 		&self, request_id: LSPSRequestId, counterparty_node_id: &PublicKey,
 		response: LSPS1CreateOrderResponse,
 	) -> Result<(), LightningError> {
+		if !response.order.amounts_within_max_money()
+			|| !response.payment.amounts_within_max_money()
+		{
+			return self.handle_get_order_error(
+				request_id,
+				counterparty_node_id,
+				invalid_amounts_error(),
+			);
+		}
+
 		let event_queue_notifier = self.pending_events.notifier();
 
 		let outer_state_lock = self.per_peer_state.read().unwrap();

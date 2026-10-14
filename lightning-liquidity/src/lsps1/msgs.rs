@@ -30,7 +30,7 @@ pub(crate) const LSPS1_GET_INFO_METHOD_NAME: &str = "lsps1.get_info";
 pub(crate) const LSPS1_CREATE_ORDER_METHOD_NAME: &str = "lsps1.create_order";
 pub(crate) const LSPS1_GET_ORDER_METHOD_NAME: &str = "lsps1.get_order";
 
-pub(crate) const _LSPS1_CREATE_ORDER_REQUEST_INVALID_PARAMS_ERROR_CODE: i32 = -32602;
+pub(crate) const LSPS1_CREATE_ORDER_REQUEST_INVALID_PARAMS_ERROR_CODE: i32 = -32602;
 pub(crate) const LSPS1_CREATE_ORDER_REQUEST_OPTION_MISMATCH_ERROR_CODE: i32 = 100;
 pub(crate) const LSPS1_GET_ORDER_REQUEST_ORDER_NOT_FOUND_ERROR_CODE: i32 = 101;
 pub(crate) const LSPS1_CREATE_ORDER_REQUEST_UNRECOGNIZED_OR_STALE_TOKEN_ERROR_CODE: i32 = 102;
@@ -96,6 +96,21 @@ pub struct LSPS1Options {
 	pub max_channel_balance: Amount,
 }
 
+impl LSPS1Options {
+	pub(crate) fn amounts_within_max_money(&self) -> bool {
+		[
+			self.min_initial_client_balance,
+			self.max_initial_client_balance,
+			self.min_initial_lsp_balance,
+			self.max_initial_lsp_balance,
+			self.min_channel_balance,
+			self.max_channel_balance,
+		]
+		.into_iter()
+		.all(|amount| amount <= Amount::MAX_MONEY)
+	}
+}
+
 /// A response to a [`LSPS1GetInfoRequest`].
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LSPS1GetInfoResponse {
@@ -155,6 +170,14 @@ impl_ser_tlv_based!(LSPS1OrderParams, {
 	(12, announce_channel, required),
 });
 
+impl LSPS1OrderParams {
+	pub(crate) fn amounts_within_max_money(&self) -> bool {
+		self.lsp_balance
+			.checked_add(self.client_balance)
+			.is_some_and(|channel_balance| channel_balance <= Amount::MAX_MONEY)
+	}
+}
+
 /// A response to a [`LSPS1CreateOrderRequest`].
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LSPS1CreateOrderResponse {
@@ -207,6 +230,21 @@ impl_ser_tlv_based!(LSPS1PaymentInfo, {
 	(2, bolt12, option),
 	(4, onchain, option),
 });
+
+impl LSPS1PaymentInfo {
+	pub(crate) fn amounts_within_max_money(&self) -> bool {
+		[
+			self.bolt11.as_ref().map(|payment| (payment.fee_total, payment.order_total)),
+			self.bolt12.as_ref().map(|payment| (payment.fee_total, payment.order_total)),
+			self.onchain.as_ref().map(|payment| (payment.fee_total, payment.order_total)),
+		]
+		.into_iter()
+		.flatten()
+		.all(|(fee_total, order_total)| {
+			fee_total <= Amount::MAX_MONEY && order_total <= Amount::MAX_MONEY
+		})
+	}
+}
 
 /// A Lightning payment using BOLT 11.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

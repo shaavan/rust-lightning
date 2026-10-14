@@ -44,7 +44,7 @@ pub enum LSPS1ClientEvent {
 		supported_options: LSPS1Options,
 	},
 	/// A request previously issued via [`LSPS1ClientHandler::request_supported_options`]
-	/// failed as the LSP returned an error response.
+	/// failed because the LSP returned an error or its response contained invalid amounts.
 	///
 	/// **Note: ** This event will *not* be persisted across restarts.
 	///
@@ -59,7 +59,7 @@ pub enum LSPS1ClientEvent {
 		request_id: LSPSRequestId,
 		/// The node id of the LSP that provided this response.
 		counterparty_node_id: PublicKey,
-		/// The error that was returned.
+		/// The error returned by the LSP or generated when rejecting its response.
 		error: LSPSResponseError,
 	},
 	/// Confirmation from the LSP about the order created by the client.
@@ -119,8 +119,9 @@ pub enum LSPS1ClientEvent {
 		/// The details regarding state of the channel ordered.
 		channel: Option<LSPS1ChannelInfo>,
 	},
-	/// A request previously issued via [`LSPS1ClientHandler::create_order`] or [`LSPS1ClientHandler::check_order_status`].
-	/// failed as the LSP returned an error response.
+	/// A request previously issued via [`LSPS1ClientHandler::create_order`] or
+	/// [`LSPS1ClientHandler::check_order_status`] failed because the LSP returned an error or its
+	/// response contained invalid amounts.
 	///
 	/// **Note: ** This event will *not* be persisted across restarts.
 	///
@@ -137,7 +138,7 @@ pub enum LSPS1ClientEvent {
 		request_id: LSPSRequestId,
 		/// The node id of the LSP.
 		counterparty_node_id: PublicKey,
-		/// The error that was returned.
+		/// The error returned by the LSP or generated when rejecting its response.
 		error: LSPSResponseError,
 	},
 }
