@@ -40,6 +40,7 @@ use lightning_liquidity::utils::time::{DefaultTimeProvider, TimeProvider};
 use lightning_liquidity::LiquidityManagerSync;
 use lightning_liquidity::{LiquidityClientConfig, LiquidityServiceConfig};
 
+use lightning_types::amount::LightningAmount;
 use lightning_types::payment::PaymentHash;
 
 use std::str::FromStr;
@@ -169,13 +170,13 @@ fn establish_lsps2_prior_interaction(lsps_nodes: &LSPSNodes) {
 			assert_eq!(request_id, get_info_request_id);
 			assert_eq!(counterparty_node_id, client_node_id);
 			let raw_opening_params = LSPS2RawOpeningFeeParams {
-				min_fee_msat: 1000,
+				min_fee: LightningAmount::from_msat(1000),
 				proportional: 0,
 				valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 				min_lifetime: 144,
 				max_client_to_self_delay: 144,
-				min_payment_size_msat: 1,
-				max_payment_size_msat: 1_000_000_000,
+				min_payment_size: LightningAmount::from_msat(1),
+				max_payment_size: LightningAmount::from_msat(1_000_000_000),
 			};
 			lsps2_service
 				.opening_fee_params_generated(
@@ -197,9 +198,9 @@ fn establish_lsps2_prior_interaction(lsps_nodes: &LSPSNodes) {
 		_ => panic!("Unexpected event"),
 	};
 
-	let payment_size_msat = Some(1_000_000);
+	let payment_size = Some(LightningAmount::from_msat(1_000_000));
 	let buy_request_id = lsps2_client
-		.select_opening_params(service_node_id, payment_size_msat, opening_fee_params.clone())
+		.select_opening_params(service_node_id, payment_size, opening_fee_params.clone())
 		.unwrap();
 	let buy_req = get_lsps_message!(client_node, service_node_id);
 	service_node.liquidity_manager.handle_custom_message(buy_req, client_node_id).unwrap();
@@ -225,7 +226,13 @@ fn establish_lsps2_prior_interaction(lsps_nodes: &LSPSNodes) {
 	let intercept_id = InterceptId([0; 32]);
 	let payment_hash = PaymentHash([1; 32]);
 	lsps2_service
-		.htlc_intercepted(intercept_scid, intercept_id, 1_000_000, payment_hash, 1_000_000)
+		.htlc_intercepted(
+			intercept_scid,
+			intercept_id,
+			LightningAmount::from_msat(1_000_000),
+			payment_hash,
+			LightningAmount::from_msat(1_000_000),
+		)
 		.unwrap();
 
 	let _ = service_node.liquidity_manager.next_event().unwrap();

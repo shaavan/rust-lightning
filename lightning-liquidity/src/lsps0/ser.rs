@@ -866,21 +866,41 @@ pub(crate) mod string_sat_amount {
 	}
 }
 
-pub(crate) mod string_amount_option {
-	use alloc::string::{String, ToString};
-	use core::str::FromStr;
-	use serde::de::Unexpected;
-	use serde::{Deserialize, Deserializer, Serialize, Serializer};
+pub(crate) mod string_msat_amount {
+	use lightning_types::amount::LightningAmount;
+	use serde::{Deserializer, Serializer};
 
-	pub(crate) fn serialize<S>(x: &Option<u64>, s: S) -> Result<S::Ok, S::Error>
+	pub(crate) fn serialize<S>(amount: &LightningAmount, serializer: S) -> Result<S::Ok, S::Error>
 	where
 		S: Serializer,
 	{
-		let v = x.as_ref().map(|v| v.to_string());
+		super::string_amount::serialize(&amount.to_msat(), serializer)
+	}
+
+	pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<LightningAmount, D::Error>
+	where
+		D: Deserializer<'de>,
+	{
+		super::string_amount::deserialize(deserializer).map(LightningAmount::from_msat)
+	}
+}
+
+pub(crate) mod string_msat_amount_option {
+	use alloc::string::{String, ToString};
+	use core::str::FromStr;
+	use lightning_types::amount::LightningAmount;
+	use serde::de::Unexpected;
+	use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+	pub(crate) fn serialize<S>(x: &Option<LightningAmount>, s: S) -> Result<S::Ok, S::Error>
+	where
+		S: Serializer,
+	{
+		let v = x.as_ref().map(|v| v.to_msat().to_string());
 		Option::<String>::serialize(&v, s)
 	}
 
-	pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+	pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Option<LightningAmount>, D::Error>
 	where
 		D: Deserializer<'de>,
 	{
@@ -888,7 +908,7 @@ pub(crate) mod string_amount_option {
 			let val = u64::from_str(&buf).map_err(|_| {
 				serde::de::Error::invalid_value(Unexpected::Str(&buf), &"invalid u64 amount string")
 			})?;
-			Ok(Some(val))
+			Ok(Some(LightningAmount::from_msat(val)))
 		} else {
 			Ok(None)
 		}

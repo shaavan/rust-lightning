@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 use lightning::impl_ser_tlv_based;
 use lightning::ln::channelmanager::InterceptId;
+use lightning_types::amount::LightningAmount;
 use lightning_types::payment::PaymentHash;
 
 /// Holds payments with the corresponding HTLCs until it is possible to pay the fee.
@@ -26,13 +27,13 @@ impl PaymentQueue {
 		PaymentQueue { payments: Vec::new() }
 	}
 
-	fn payment_status(entry: &PaymentQueueEntry) -> (u64, usize) {
-		let total_expected_outbound_amount_msat =
-			entry.htlcs.iter().map(|htlc| htlc.expected_outbound_amount_msat).sum();
-		(total_expected_outbound_amount_msat, entry.htlcs.len())
+	fn payment_status(entry: &PaymentQueueEntry) -> (LightningAmount, usize) {
+		let total_expected_outbound_amount =
+			entry.htlcs.iter().map(|htlc| htlc.expected_outbound_amount).sum();
+		(total_expected_outbound_amount, entry.htlcs.len())
 	}
 
-	pub(crate) fn add_htlc(&mut self, new_htlc: InterceptedHTLC) -> (u64, usize) {
+	pub(crate) fn add_htlc(&mut self, new_htlc: InterceptedHTLC) -> (LightningAmount, usize) {
 		if let Some(entry) = self
 			.payments
 			.iter()
@@ -50,18 +51,20 @@ impl PaymentQueue {
 			entry.htlcs.push(new_htlc);
 			Self::payment_status(entry)
 		} else {
-			let expected_outbound_amount_msat = new_htlc.expected_outbound_amount_msat;
+			let expected_outbound_amount = new_htlc.expected_outbound_amount;
 			let entry =
 				PaymentQueueEntry { payment_hash: new_htlc.payment_hash, htlcs: vec![new_htlc] };
 			self.payments.push(entry);
-			(expected_outbound_amount_msat, 1)
+			(expected_outbound_amount, 1)
 		}
 	}
 
-	pub(crate) fn pop_greater_than_msat(&mut self, amount_msat: u64) -> Option<PaymentQueueEntry> {
+	pub(crate) fn pop_greater_than(
+		&mut self, amount: LightningAmount,
+	) -> Option<PaymentQueueEntry> {
 		let position = self.payments.iter().position(|entry| {
-			entry.htlcs.iter().map(|htlc| htlc.expected_outbound_amount_msat).sum::<u64>()
-				>= amount_msat
+			entry.htlcs.iter().map(|htlc| htlc.expected_outbound_amount).sum::<LightningAmount>()
+				>= amount
 		});
 		position.map(|position| self.payments.remove(position))
 	}
@@ -89,13 +92,13 @@ impl_ser_tlv_based!(PaymentQueueEntry, {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) struct InterceptedHTLC {
 	pub(crate) intercept_id: InterceptId,
-	pub(crate) expected_outbound_amount_msat: u64,
+	pub(crate) expected_outbound_amount: LightningAmount,
 	pub(crate) payment_hash: PaymentHash,
 }
 
 impl_ser_tlv_based!(InterceptedHTLC, {
 	(0, intercept_id, required),
-	(2, expected_outbound_amount_msat, required),
+	(2, expected_outbound_amount, required),
 	(4, payment_hash, required),
 });
 
@@ -109,39 +112,39 @@ mod tests {
 		assert_eq!(
 			payment_queue.add_htlc(InterceptedHTLC {
 				intercept_id: InterceptId([0; 32]),
-				expected_outbound_amount_msat: 200_000_000,
+				expected_outbound_amount: LightningAmount::from_msat(200_000_000),
 				payment_hash: PaymentHash([100; 32]),
 			}),
-			(200_000_000, 1),
+			(LightningAmount::from_msat(200_000_000), 1),
 		);
-		assert_eq!(payment_queue.pop_greater_than_msat(500_000_000), None);
+		assert_eq!(payment_queue.pop_greater_than(LightningAmount::from_msat(500_000_000)), None);
 
 		assert_eq!(
 			payment_queue.add_htlc(InterceptedHTLC {
 				intercept_id: InterceptId([1; 32]),
-				expected_outbound_amount_msat: 300_000_000,
+				expected_outbound_amount: LightningAmount::from_msat(300_000_000),
 				payment_hash: PaymentHash([101; 32]),
 			}),
-			(300_000_000, 1),
+			(LightningAmount::from_msat(300_000_000), 1),
 		);
-		assert_eq!(payment_queue.pop_greater_than_msat(500_000_000), None);
+		assert_eq!(payment_queue.pop_greater_than(LightningAmount::from_msat(500_000_000)), None);
 
 		assert_eq!(
 			payment_queue.add_htlc(InterceptedHTLC {
 				intercept_id: InterceptId([2; 32]),
-				expected_outbound_amount_msat: 300_000_000,
+				expected_outbound_amount: LightningAmount::from_msat(300_000_000),
 				payment_hash: PaymentHash([100; 32]),
 			}),
-			(500_000_000, 2),
+			(LightningAmount::from_msat(500_000_000), 2),
 		);
 
 		assert_eq!(
 			payment_queue.add_htlc(InterceptedHTLC {
 				intercept_id: InterceptId([2; 32]),
-				expected_outbound_amount_msat: 300_000_000,
+				expected_outbound_amount: LightningAmount::from_msat(300_000_000),
 				payment_hash: PaymentHash([100; 32]),
 			}),
-			(500_000_000, 2),
+			(LightningAmount::from_msat(500_000_000), 2),
 		);
 
 		let expected_entry = PaymentQueueEntry {
@@ -149,22 +152,25 @@ mod tests {
 			htlcs: vec![
 				InterceptedHTLC {
 					intercept_id: InterceptId([0; 32]),
-					expected_outbound_amount_msat: 200_000_000,
+					expected_outbound_amount: LightningAmount::from_msat(200_000_000),
 					payment_hash: PaymentHash([100; 32]),
 				},
 				InterceptedHTLC {
 					intercept_id: InterceptId([2; 32]),
-					expected_outbound_amount_msat: 300_000_000,
+					expected_outbound_amount: LightningAmount::from_msat(300_000_000),
 					payment_hash: PaymentHash([100; 32]),
 				},
 			],
 		};
-		assert_eq!(payment_queue.pop_greater_than_msat(500_000_000), Some(expected_entry),);
+		assert_eq!(
+			payment_queue.pop_greater_than(LightningAmount::from_msat(500_000_000)),
+			Some(expected_entry),
+		);
 		assert_eq!(
 			payment_queue.clear(),
 			vec![InterceptedHTLC {
 				intercept_id: InterceptId([1; 32]),
-				expected_outbound_amount_msat: 300_000_000,
+				expected_outbound_amount: LightningAmount::from_msat(300_000_000),
 				payment_hash: PaymentHash([101; 32]),
 			}]
 		);

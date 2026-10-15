@@ -45,10 +45,11 @@ use lightning::util::test_utils::{TestBroadcaster, TestStore};
 
 use lightning_invoice::{Bolt11Invoice, InvoiceBuilder, RoutingFees};
 
+use lightning_types::amount::LightningAmount;
 use lightning_types::payment::PaymentHash;
 
 use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
-use bitcoin::Network;
+use bitcoin::{Amount, Network};
 use lightning_types::payment::PaymentPreimage;
 
 use std::str::FromStr;
@@ -116,7 +117,8 @@ fn setup_test_lsps2_nodes_with_payer<'a, 'b, 'c>(
 
 fn create_jit_invoice(
 	node: &LiquidityNode<'_, '_, '_>, service_node_id: PublicKey, intercept_scid: u64,
-	cltv_expiry_delta: u32, payment_size_msat: Option<u64>, description: &str, expiry_secs: u32,
+	cltv_expiry_delta: u32, payment_size: Option<LightningAmount>, description: &str,
+	expiry_secs: u32,
 ) -> Result<Bolt11Invoice, ()> {
 	// LSPS2 requires min_final_cltv_expiry_delta to be at least 2 more than usual.
 	let min_final_cltv_expiry_delta = MIN_FINAL_CLTV_EXPIRY_DELTA + 2;
@@ -146,8 +148,8 @@ fn create_jit_invoice(
 		.expiry_time(Duration::from_secs(expiry_secs.into()))
 		.private_route(route_hint);
 
-	if let Some(amount_msat) = payment_size_msat {
-		invoice_builder = invoice_builder.amount_milli_satoshis(amount_msat).basic_mpp();
+	if let Some(amount) = payment_size {
+		invoice_builder = invoice_builder.amount_milli_satoshis(amount.to_msat()).basic_mpp();
 	}
 
 	let raw_invoice = invoice_builder.build_raw().map_err(|e| {
@@ -200,13 +202,13 @@ fn invoice_generation_flow() {
 	}
 
 	let raw_opening_params = LSPS2RawOpeningFeeParams {
-		min_fee_msat: 100,
+		min_fee: LightningAmount::from_msat(100),
 		proportional: 21,
 		valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 		min_lifetime: 144,
 		max_client_to_self_delay: 128,
-		min_payment_size_msat: 1,
-		max_payment_size_msat: 100_000_000,
+		min_payment_size: LightningAmount::from_msat(1),
+		max_payment_size: LightningAmount::from_msat(100_000_000),
 	};
 
 	service_handler
@@ -243,9 +245,9 @@ fn invoice_generation_flow() {
 		_ => panic!("Unexpected event"),
 	};
 
-	let payment_size_msat = Some(1_000_000);
+	let payment_size = Some(LightningAmount::from_msat(1_000_000));
 	let buy_request_id = client_handler
-		.select_opening_params(service_node_id, payment_size_msat, opening_fee_params.clone())
+		.select_opening_params(service_node_id, payment_size, opening_fee_params.clone())
 		.unwrap();
 
 	let buy_request = get_lsps_message!(client_node, service_node_id);
@@ -256,13 +258,13 @@ fn invoice_generation_flow() {
 		request_id,
 		counterparty_node_id,
 		opening_fee_params: ofp,
-		payment_size_msat: psm,
+		payment_size: psm,
 	}) = buy_event
 	{
 		assert_eq!(request_id, buy_request_id);
 		assert_eq!(counterparty_node_id, client_node_id);
 		assert_eq!(opening_fee_params, ofp);
-		assert_eq!(payment_size_msat, psm);
+		assert_eq!(payment_size, psm);
 	} else {
 		panic!("Unexpected event");
 	}
@@ -292,14 +294,14 @@ fn invoice_generation_flow() {
 		counterparty_node_id,
 		intercept_scid: iscid,
 		cltv_expiry_delta: ced,
-		payment_size_msat: psm,
+		payment_size: psm,
 	}) = invoice_params_event
 	{
 		assert_eq!(request_id, buy_request_id);
 		assert_eq!(counterparty_node_id, service_node_id);
 		assert_eq!(intercept_scid, iscid);
 		assert_eq!(cltv_expiry_delta, ced);
-		assert_eq!(payment_size_msat, psm);
+		assert_eq!(payment_size, psm);
 	} else {
 		panic!("Unexpected event");
 	}
@@ -311,7 +313,7 @@ fn invoice_generation_flow() {
 		service_node_id,
 		intercept_scid,
 		cltv_expiry_delta,
-		payment_size_msat,
+		payment_size,
 		description,
 		expiry_secs,
 	)
@@ -340,13 +342,13 @@ fn channel_open_failed() {
 	let _get_info_event = service_node.liquidity_manager.next_event().unwrap();
 
 	let raw_opening_params = LSPS2RawOpeningFeeParams {
-		min_fee_msat: 100,
+		min_fee: LightningAmount::from_msat(100),
 		proportional: 21,
 		valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 		min_lifetime: 144,
 		max_client_to_self_delay: 128,
-		min_payment_size_msat: 1,
-		max_payment_size_msat: 100_000_000,
+		min_payment_size: LightningAmount::from_msat(1),
+		max_payment_size: LightningAmount::from_msat(100_000_000),
 	};
 	service_handler
 		.opening_fee_params_generated(
@@ -370,9 +372,9 @@ fn channel_open_failed() {
 		_ => panic!("Unexpected event"),
 	};
 
-	let payment_size_msat = Some(1_000_000);
+	let payment_size = Some(LightningAmount::from_msat(1_000_000));
 	let buy_request_id = client_handler
-		.select_opening_params(service_node_id, payment_size_msat, opening_fee_params.clone())
+		.select_opening_params(service_node_id, payment_size, opening_fee_params.clone())
 		.unwrap();
 	let buy_request = get_lsps_message!(client_node, service_node_id);
 	service_node.liquidity_manager.handle_custom_message(buy_request, client_node_id).unwrap();
@@ -408,19 +410,13 @@ fn channel_open_failed() {
 		other => panic!("Unexpected error type: {:?}", other),
 	}
 
-	let htlc_amount_msat = 1_000_000;
+	let htlc_amount = LightningAmount::from_msat(1_000_000);
 	let intercept_id = InterceptId([0; 32]);
 	let payment_hash = PaymentHash([1; 32]);
 
 	// This should trigger an OpenChannel event
 	service_handler
-		.htlc_intercepted(
-			intercept_scid,
-			intercept_id,
-			htlc_amount_msat,
-			payment_hash,
-			htlc_amount_msat,
-		)
+		.htlc_intercepted(intercept_scid, intercept_id, htlc_amount, payment_hash, htlc_amount)
 		.unwrap();
 
 	let _ = match service_node.liquidity_manager.next_event().unwrap() {
@@ -441,13 +437,7 @@ fn channel_open_failed() {
 	// Verify we can restart the flow with another HTLC
 	let new_intercept_id = InterceptId([1; 32]);
 	service_handler
-		.htlc_intercepted(
-			intercept_scid,
-			new_intercept_id,
-			htlc_amount_msat,
-			payment_hash,
-			htlc_amount_msat,
-		)
+		.htlc_intercepted(intercept_scid, new_intercept_id, htlc_amount, payment_hash, htlc_amount)
 		.unwrap();
 
 	// Should get another OpenChannel event which confirms the reset worked
@@ -494,8 +484,8 @@ fn channel_open_failed_releases_intercepted_htlcs() {
 	let intercept_scid = service_node.node.get_intercept_scid();
 	let user_channel_id = 42u128;
 	let cltv_expiry_delta: u32 = 144;
-	let payment_size_msat = Some(1_000_000);
-	let fee_base_msat: u64 = 1_000;
+	let payment_size = Some(LightningAmount::from_msat(1_000_000));
+	let fee_base = LightningAmount::from_msat(1_000);
 
 	execute_lsps2_dance(
 		&lsps_nodes,
@@ -503,8 +493,8 @@ fn channel_open_failed_releases_intercepted_htlcs() {
 		user_channel_id,
 		cltv_expiry_delta,
 		promise_secret,
-		payment_size_msat,
-		fee_base_msat,
+		payment_size,
+		fee_base,
 	);
 
 	let invoice = create_jit_invoice(
@@ -512,7 +502,7 @@ fn channel_open_failed_releases_intercepted_htlcs() {
 		service_node_id,
 		intercept_scid,
 		cltv_expiry_delta,
-		payment_size_msat,
+		payment_size,
 		"channel-open-failed-cleanup",
 		3600,
 	)
@@ -551,9 +541,9 @@ fn channel_open_failed_releases_intercepted_htlcs() {
 				.htlc_intercepted(
 					*requested_next_hop_scid,
 					*intercept_id,
-					*expected_outbound_amount_msat,
+					LightningAmount::from_msat(*expected_outbound_amount_msat),
 					*payment_hash,
-					*inbound_amount_msat,
+					LightningAmount::from_msat(*inbound_amount_msat),
 				)
 				.unwrap();
 			*intercept_id
@@ -616,8 +606,8 @@ fn htlc_declaring_more_than_delivered_is_failed_back() {
 	let intercept_scid = service_node.node.get_intercept_scid();
 	let user_channel_id = 42u128;
 	let cltv_expiry_delta: u32 = 144;
-	let payment_size_msat = Some(1_000_000);
-	let fee_base_msat: u64 = 1_000;
+	let payment_size = Some(LightningAmount::from_msat(1_000_000));
+	let fee_base = LightningAmount::from_msat(1_000);
 
 	execute_lsps2_dance(
 		&lsps_nodes,
@@ -625,8 +615,8 @@ fn htlc_declaring_more_than_delivered_is_failed_back() {
 		user_channel_id,
 		cltv_expiry_delta,
 		promise_secret,
-		payment_size_msat,
-		fee_base_msat,
+		payment_size,
+		fee_base,
 	);
 
 	let invoice = create_jit_invoice(
@@ -634,7 +624,7 @@ fn htlc_declaring_more_than_delivered_is_failed_back() {
 		service_node_id,
 		intercept_scid,
 		cltv_expiry_delta,
-		payment_size_msat,
+		payment_size,
 		"declared-more-than-delivered",
 		3600,
 	)
@@ -659,7 +649,7 @@ fn htlc_declaring_more_than_delivered_is_failed_back() {
 
 	let events = service_node.inner.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
-	let (intercept_id, payment_hash, expected_outbound_amount_msat) = match &events[0] {
+	let (intercept_id, payment_hash, expected_outbound_amount) = match &events[0] {
 		Event::HTLCIntercepted {
 			intercept_id,
 			requested_next_hop_scid,
@@ -668,7 +658,11 @@ fn htlc_declaring_more_than_delivered_is_failed_back() {
 			..
 		} => {
 			assert_eq!(*requested_next_hop_scid, intercept_scid);
-			(*intercept_id, *payment_hash, *expected_outbound_amount_msat)
+			(
+				*intercept_id,
+				*payment_hash,
+				LightningAmount::from_msat(*expected_outbound_amount_msat),
+			)
 		},
 		other => panic!("Expected HTLCIntercepted, got {:?}", other),
 	};
@@ -677,9 +671,9 @@ fn htlc_declaring_more_than_delivered_is_failed_back() {
 	let result = service_handler.htlc_intercepted(
 		intercept_scid,
 		intercept_id,
-		expected_outbound_amount_msat,
+		expected_outbound_amount,
 		payment_hash,
-		expected_outbound_amount_msat - 1,
+		expected_outbound_amount - LightningAmount::ONE_MSAT,
 	);
 	match result {
 		Err(APIError::APIMisuseError { err }) => {
@@ -708,9 +702,9 @@ fn htlc_declaring_more_than_delivered_is_failed_back() {
 		.htlc_intercepted(
 			intercept_scid,
 			InterceptId([7; 32]),
-			expected_outbound_amount_msat,
+			expected_outbound_amount,
 			payment_hash,
-			expected_outbound_amount_msat,
+			expected_outbound_amount,
 		)
 		.unwrap();
 	match service_node.liquidity_manager.next_event().unwrap() {
@@ -770,13 +764,13 @@ fn channel_open_abandoned() {
 	let _get_info_event = service_node.liquidity_manager.next_event().unwrap();
 
 	let raw_opening_params = LSPS2RawOpeningFeeParams {
-		min_fee_msat: 100,
+		min_fee: LightningAmount::from_msat(100),
 		proportional: 21,
 		valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 		min_lifetime: 144,
 		max_client_to_self_delay: 128,
-		min_payment_size_msat: 1,
-		max_payment_size_msat: 100_000_000,
+		min_payment_size: LightningAmount::from_msat(1),
+		max_payment_size: LightningAmount::from_msat(100_000_000),
 	};
 	service_handler
 		.opening_fee_params_generated(
@@ -800,9 +794,9 @@ fn channel_open_abandoned() {
 		_ => panic!("Unexpected event"),
 	};
 
-	let payment_size_msat = Some(1_000_000);
+	let payment_size = Some(LightningAmount::from_msat(1_000_000));
 	let buy_request_id = client_handler
-		.select_opening_params(service_node_id, payment_size_msat, opening_fee_params.clone())
+		.select_opening_params(service_node_id, payment_size, opening_fee_params.clone())
 		.unwrap();
 	let buy_request = get_lsps_message!(client_node, service_node_id);
 	service_node.liquidity_manager.handle_custom_message(buy_request, client_node_id).unwrap();
@@ -861,8 +855,8 @@ fn channel_open_abandoned_releases_intercepted_htlcs() {
 	let intercept_scid = service_node.node.get_intercept_scid();
 	let user_channel_id = 42u128;
 	let cltv_expiry_delta: u32 = 144;
-	let payment_size_msat = Some(1_000_000);
-	let fee_base_msat: u64 = 1_000;
+	let payment_size = Some(LightningAmount::from_msat(1_000_000));
+	let fee_base = LightningAmount::from_msat(1_000);
 
 	execute_lsps2_dance(
 		&lsps_nodes,
@@ -870,8 +864,8 @@ fn channel_open_abandoned_releases_intercepted_htlcs() {
 		user_channel_id,
 		cltv_expiry_delta,
 		promise_secret,
-		payment_size_msat,
-		fee_base_msat,
+		payment_size,
+		fee_base,
 	);
 
 	let invoice = create_jit_invoice(
@@ -879,7 +873,7 @@ fn channel_open_abandoned_releases_intercepted_htlcs() {
 		service_node_id,
 		intercept_scid,
 		cltv_expiry_delta,
-		payment_size_msat,
+		payment_size,
 		"channel-open-abandoned-cleanup",
 		3600,
 	)
@@ -918,9 +912,9 @@ fn channel_open_abandoned_releases_intercepted_htlcs() {
 				.htlc_intercepted(
 					*requested_next_hop_scid,
 					*intercept_id,
-					*expected_outbound_amount_msat,
+					LightningAmount::from_msat(*expected_outbound_amount_msat),
 					*payment_hash,
-					*inbound_amount_msat,
+					LightningAmount::from_msat(*inbound_amount_msat),
 				)
 				.unwrap();
 			*intercept_id
@@ -1064,13 +1058,13 @@ fn max_total_requests_buy_rejected() {
 		get_info_event
 	{
 		let raw_opening_params = LSPS2RawOpeningFeeParams {
-			min_fee_msat: 100,
+			min_fee: LightningAmount::from_msat(100),
 			proportional: 21,
 			valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 			min_lifetime: 144,
 			max_client_to_self_delay: 128,
-			min_payment_size_msat: 1,
-			max_payment_size_msat: 100_000_000,
+			min_payment_size: LightningAmount::from_msat(1),
+			max_payment_size: LightningAmount::from_msat(100_000_000),
 		};
 
 		service_handler
@@ -1133,9 +1127,9 @@ fn max_total_requests_buy_rejected() {
 	}
 
 	// Now try to send a Buy request with our special node, which should be rejected
-	let payment_size_msat = Some(1_000_000);
+	let payment_size = Some(LightningAmount::from_msat(1_000_000));
 	let buy_request_id = client_handler
-		.select_opening_params(service_node_id, payment_size_msat, opening_fee_params)
+		.select_opening_params(service_node_id, payment_size, opening_fee_params)
 		.unwrap();
 	let buy_request = get_lsps_message!(client_node, service_node_id);
 
@@ -1199,13 +1193,13 @@ fn invalid_token_flow() {
 		// Attempt to respond to the same request again which should fail
 		// because the request has been removed from pending_requests
 		let raw_opening_params = LSPS2RawOpeningFeeParams {
-			min_fee_msat: 100,
+			min_fee: LightningAmount::from_msat(100),
 			proportional: 21,
 			valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 			min_lifetime: 144,
 			max_client_to_self_delay: 128,
-			min_payment_size_msat: 1,
-			max_payment_size_msat: 100_000_000,
+			min_payment_size: LightningAmount::from_msat(1),
+			max_payment_size: LightningAmount::from_msat(100_000_000),
 		};
 
 		let result = service_handler.opening_fee_params_generated(
@@ -1265,22 +1259,23 @@ fn opening_fee_params_menu_is_sorted_by_spec() {
 		_ => panic!("Unexpected event"),
 	};
 
-	let raw_params_generator = |min_fee_msat: u64, proportional: u32| LSPS2RawOpeningFeeParams {
-		min_fee_msat,
-		proportional,
-		valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
-		min_lifetime: 144,
-		max_client_to_self_delay: 128,
-		min_payment_size_msat: 1,
-		max_payment_size_msat: 100_000_000,
-	};
+	let raw_params_generator =
+		|min_fee: LightningAmount, proportional: u32| LSPS2RawOpeningFeeParams {
+			min_fee,
+			proportional,
+			valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
+			min_lifetime: 144,
+			max_client_to_self_delay: 128,
+			min_payment_size: LightningAmount::from_msat(1),
+			max_payment_size: LightningAmount::from_msat(100_000_000),
+		};
 
 	let raw_params = vec![
-		raw_params_generator(200, 20), // Will be sorted to position 2
-		raw_params_generator(100, 10), // Will be sorted to position 0 (lowest min_fee, lowest proportional)
-		raw_params_generator(300, 30), // Will be sorted to position 4 (highest min_fee, highest proportional)
-		raw_params_generator(100, 20), // Will be sorted to position 1 (same min_fee as 0, higher proportional)
-		raw_params_generator(200, 30), // Will be sorted to position 3 (higher min_fee than 2, higher proportional)
+		raw_params_generator(LightningAmount::from_msat(200), 20), // Will be sorted to position 2
+		raw_params_generator(LightningAmount::from_msat(100), 10), // Will be sorted to position 0 (lowest min_fee, lowest proportional)
+		raw_params_generator(LightningAmount::from_msat(300), 30), // Will be sorted to position 4 (highest min_fee, highest proportional)
+		raw_params_generator(LightningAmount::from_msat(100), 20), // Will be sorted to position 1 (same min_fee as 0, higher proportional)
+		raw_params_generator(LightningAmount::from_msat(200), 30), // Will be sorted to position 3 (higher min_fee than 2, higher proportional)
 	];
 
 	service_handler
@@ -1302,16 +1297,15 @@ fn opening_fee_params_menu_is_sorted_by_spec() {
 		// The LSP, when ordering the opening_fee_params_menu array, MUST order by the following rules:
 		// The 0th item MAY have any parameters.
 		// Each succeeding item MUST, compared to the previous item, obey any one of the following:
-		// Have a larger min_fee_msat, and equal proportional.
-		// Have a larger proportional, and equal min_fee_msat.
-		// Have a larger min_fee_msat, AND larger proportional.
+		// Have a larger min_fee, and equal proportional.
+		// Have a larger proportional, and equal min_fee.
+		// Have a larger min_fee, AND larger proportional.
 		for (cur, next) in
 			opening_fee_params_menu.iter().zip(opening_fee_params_menu.iter().skip(1))
 		{
-			let valid = (next.min_fee_msat > cur.min_fee_msat
-				&& next.proportional == cur.proportional)
-				|| (next.proportional > cur.proportional && next.min_fee_msat == cur.min_fee_msat)
-				|| (next.min_fee_msat > cur.min_fee_msat && next.proportional > cur.proportional);
+			let valid = (next.min_fee > cur.min_fee && next.proportional == cur.proportional)
+				|| (next.proportional > cur.proportional && next.min_fee == cur.min_fee)
+				|| (next.min_fee > cur.min_fee && next.proportional > cur.proportional);
 			assert!(valid, "Params not sorted as per spec");
 		}
 	} else {
@@ -1378,13 +1372,13 @@ fn lsps2_service_handler_persistence_across_restarts() {
 		};
 
 		let raw_opening_params = LSPS2RawOpeningFeeParams {
-			min_fee_msat: 100,
+			min_fee: LightningAmount::from_msat(100),
 			proportional: 21,
 			valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 			min_lifetime: 144,
 			max_client_to_self_delay: 128,
-			min_payment_size_msat: 1,
-			max_payment_size_msat: 100_000_000,
+			min_payment_size: LightningAmount::from_msat(1),
+			max_payment_size: LightningAmount::from_msat(100_000_000),
 		};
 
 		service_handler
@@ -1410,9 +1404,9 @@ fn lsps2_service_handler_persistence_across_restarts() {
 		};
 
 		// Client makes a buy request
-		let payment_size_msat = Some(1_000_000);
+		let payment_size = Some(LightningAmount::from_msat(1_000_000));
 		let buy_request_id = client_handler
-			.select_opening_params(service_node_id, payment_size_msat, opening_fee_params.clone())
+			.select_opening_params(service_node_id, payment_size, opening_fee_params.clone())
 			.unwrap();
 
 		let buy_request = get_lsps_message!(client_node, service_node_id);
@@ -1478,16 +1472,16 @@ fn lsps2_service_handler_persistence_across_restarts() {
 
 		// Verify the state was properly restored by checking if the channel exists
 		// We can do this by trying to call htlc_intercepted which should succeed if state was restored
-		let htlc_amount_msat = 1_000_000;
+		let htlc_amount = LightningAmount::from_msat(1_000_000);
 		let intercept_id = InterceptId([0; 32]);
 		let payment_hash = PaymentHash([1; 32]);
 
 		let result = restarted_service_handler.htlc_intercepted(
 			intercept_scid,
 			intercept_id,
-			htlc_amount_msat,
+			htlc_amount,
 			payment_hash,
-			htlc_amount_msat,
+			htlc_amount,
 		);
 
 		// This should succeed if the channel state was properly restored
@@ -1559,9 +1553,9 @@ fn client_trusts_lsp_end_to_end_test() {
 	let intercept_scid = service_node.node.get_intercept_scid();
 	let user_channel_id = 42;
 	let cltv_expiry_delta: u32 = 144;
-	let payment_size_msat = Some(1_000_000);
+	let payment_size = Some(LightningAmount::from_msat(1_000_000));
 
-	let fee_base_msat = 1000;
+	let fee_base = LightningAmount::from_msat(1000);
 
 	execute_lsps2_dance(
 		&lsps_nodes,
@@ -1569,8 +1563,8 @@ fn client_trusts_lsp_end_to_end_test() {
 		user_channel_id,
 		cltv_expiry_delta,
 		promise_secret,
-		payment_size_msat,
-		fee_base_msat,
+		payment_size,
+		fee_base,
 	);
 
 	let invoice = create_jit_invoice(
@@ -1578,7 +1572,7 @@ fn client_trusts_lsp_end_to_end_test() {
 		service_node_id,
 		intercept_scid,
 		cltv_expiry_delta,
-		payment_size_msat,
+		payment_size,
 		"asdf",
 		3600,
 	)
@@ -1603,7 +1597,7 @@ fn client_trusts_lsp_end_to_end_test() {
 
 	let events = service_node.inner.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
-	let (payment_hash, expected_outbound_amount_msat) = match &events[0] {
+	let payment_hash = match &events[0] {
 		Event::HTLCIntercepted {
 			intercept_id,
 			requested_next_hop_scid,
@@ -1618,12 +1612,12 @@ fn client_trusts_lsp_end_to_end_test() {
 				.htlc_intercepted(
 					*requested_next_hop_scid,
 					*intercept_id,
-					*expected_outbound_amount_msat,
+					LightningAmount::from_msat(*expected_outbound_amount_msat),
 					*payment_hash,
-					*inbound_amount_msat,
+					LightningAmount::from_msat(*inbound_amount_msat),
 				)
 				.unwrap();
-			(*payment_hash, expected_outbound_amount_msat)
+			*payment_hash
 		},
 		other => panic!("Expected HTLCIntercepted event, got: {:?}", other),
 	};
@@ -1633,14 +1627,14 @@ fn client_trusts_lsp_end_to_end_test() {
 	match open_channel_event {
 		LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::OpenChannel {
 			their_network_key,
-			amt_to_forward_msat,
-			opening_fee_msat,
+			amt_to_forward,
+			opening_fee,
 			user_channel_id,
 			intercept_scid: iscd,
 		}) => {
 			assert_eq!(their_network_key, client_node_id);
-			assert_eq!(amt_to_forward_msat, payment_size_msat.unwrap() - fee_base_msat);
-			assert_eq!(opening_fee_msat, fee_base_msat);
+			assert_eq!(amt_to_forward, payment_size.unwrap() - fee_base);
+			assert_eq!(opening_fee, fee_base);
 			assert_eq!(user_channel_id, 42);
 			assert_eq!(iscd, intercept_scid);
 		},
@@ -1651,13 +1645,14 @@ fn client_trusts_lsp_end_to_end_test() {
 		service_handler.channel_needs_manual_broadcast(user_channel_id, &client_node_id).unwrap();
 	assert!(result, "Channel should require manual broadcast");
 
+	let channel_value = Amount::from_sat(1_000_000);
 	let (channel_id, funding_tx) = create_channel_with_manual_broadcast(
 		&service_node_id,
 		&client_node_id,
 		&service_node,
 		&client_node,
 		user_channel_id,
-		expected_outbound_amount_msat,
+		channel_value,
 		true,
 	);
 
@@ -1714,7 +1709,7 @@ fn client_trusts_lsp_end_to_end_test() {
 	let service_events = service_node.node.get_and_clear_pending_events();
 	assert_eq!(service_events.len(), 1);
 
-	let total_fee_msat = match service_events[0].clone() {
+	let total_fee = match service_events[0].clone() {
 		Event::PaymentForwarded {
 			ref prev_htlcs,
 			ref next_htlcs,
@@ -1724,8 +1719,11 @@ fn client_trusts_lsp_end_to_end_test() {
 		} => {
 			assert_eq!(prev_htlcs[0].node_id, Some(payer_node_id));
 			assert_eq!(next_htlcs[0].node_id, Some(client_node_id));
-			service_handler.payment_forwarded(channel_id, skimmed_fee_msat.unwrap_or(0)).unwrap();
-			Some(total_fee_earned_msat.unwrap() - skimmed_fee_msat.unwrap())
+			let skimmed_fee = skimmed_fee_msat.map(LightningAmount::from_msat);
+			service_handler
+				.payment_forwarded(channel_id, skimmed_fee.unwrap_or(LightningAmount::ZERO))
+				.unwrap();
+			Some(LightningAmount::from_msat(total_fee_earned_msat.unwrap()) - skimmed_fee.unwrap())
 		},
 		_ => panic!("Expected PaymentForwarded event, got: {:?}", service_events[0]),
 	};
@@ -1733,13 +1731,19 @@ fn client_trusts_lsp_end_to_end_test() {
 	let broadcasted = service_node.inner.tx_broadcaster.txn_broadcasted.lock().unwrap();
 	assert!(broadcasted.iter().any(|b| b.compute_txid() == funding_tx.compute_txid()));
 
-	expect_payment_sent(&payer_node, preimage.unwrap(), Some(total_fee_msat), true, true);
+	expect_payment_sent(
+		&payer_node,
+		preimage.unwrap(),
+		Some(total_fee.map(|fee| fee.to_msat())),
+		true,
+		true,
+	);
 }
 
 fn execute_lsps2_dance(
 	lsps_nodes: &LSPSNodesWithPayer, intercept_scid: u64, user_channel_id: u128,
-	cltv_expiry_delta: u32, promise_secret: [u8; 32], payment_size_msat: Option<u64>,
-	fee_base_msat: u64,
+	cltv_expiry_delta: u32, promise_secret: [u8; 32], payment_size: Option<LightningAmount>,
+	fee_base: LightningAmount,
 ) {
 	let service_node = &lsps_nodes.service_node;
 	let client_node = &lsps_nodes.client_node;
@@ -1770,13 +1774,13 @@ fn execute_lsps2_dance(
 	}
 
 	let raw_opening_params = LSPS2RawOpeningFeeParams {
-		min_fee_msat: fee_base_msat,
+		min_fee: fee_base,
 		proportional: 0,
 		valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 		min_lifetime: 144,
 		max_client_to_self_delay: 128,
-		min_payment_size_msat: 1,
-		max_payment_size_msat: 100_000_000,
+		min_payment_size: LightningAmount::from_msat(1),
+		max_payment_size: LightningAmount::from_msat(100_000_000),
 	};
 
 	service_handler
@@ -1814,7 +1818,7 @@ fn execute_lsps2_dance(
 	};
 
 	let buy_request_id = client_handler
-		.select_opening_params(service_node_id, payment_size_msat, opening_fee_params.clone())
+		.select_opening_params(service_node_id, payment_size, opening_fee_params.clone())
 		.unwrap();
 
 	let buy_request = get_lsps_message!(client_node, service_node_id);
@@ -1825,13 +1829,13 @@ fn execute_lsps2_dance(
 		request_id,
 		counterparty_node_id,
 		opening_fee_params: ofp,
-		payment_size_msat: psm,
+		payment_size: psm,
 	}) = buy_event
 	{
 		assert_eq!(request_id, buy_request_id);
 		assert_eq!(counterparty_node_id, client_node_id);
 		assert_eq!(opening_fee_params, ofp);
-		assert_eq!(payment_size_msat, psm);
+		assert_eq!(payment_size, psm);
 	} else {
 		panic!("Unexpected event");
 	}
@@ -1858,14 +1862,14 @@ fn execute_lsps2_dance(
 		counterparty_node_id,
 		intercept_scid: iscid,
 		cltv_expiry_delta: ced,
-		payment_size_msat: psm,
+		payment_size: psm,
 	}) = invoice_params_event
 	{
 		assert_eq!(request_id, buy_request_id);
 		assert_eq!(counterparty_node_id, service_node_id);
 		assert_eq!(intercept_scid, iscid);
 		assert_eq!(cltv_expiry_delta, ced);
-		assert_eq!(payment_size_msat, psm);
+		assert_eq!(payment_size, psm);
 	} else {
 		panic!("Unexpected event");
 	}
@@ -1873,19 +1877,12 @@ fn execute_lsps2_dance(
 
 fn create_channel_with_manual_broadcast(
 	service_node_id: &PublicKey, client_node_id: &PublicKey, service_node: &LiquidityNode,
-	client_node: &LiquidityNode, user_channel_id: u128, expected_outbound_amount_msat: &u64,
+	client_node: &LiquidityNode, user_channel_id: u128, channel_value: Amount,
 	mark_broadcast_safe: bool,
 ) -> (ChannelId, bitcoin::Transaction) {
 	assert!(service_node
 		.node
-		.create_channel(
-			*client_node_id,
-			*expected_outbound_amount_msat,
-			0,
-			user_channel_id,
-			None,
-			None
-		)
+		.create_channel(*client_node_id, channel_value.to_sat(), 0, user_channel_id, None, None)
 		.is_ok());
 	let open_channel =
 		get_event_msg!(service_node, MessageSendEvent::SendOpenChannel, *client_node_id);
@@ -1918,7 +1915,7 @@ fn create_channel_with_manual_broadcast(
 	let (temp_channel_id, funding_tx, funding_outpoint) = create_funding_transaction(
 		&service_node,
 		&client_node_id,
-		*expected_outbound_amount_msat,
+		channel_value.to_sat(),
 		user_channel_id,
 	);
 	let service_handler = service_node.liquidity_manager.lsps2_service_handler().unwrap();
@@ -2034,8 +2031,8 @@ fn late_payment_forwarded_and_safe_after_force_close_does_not_broadcast() {
 	let intercept_scid = service_node.node.get_intercept_scid();
 	let user_channel_id = 43u128;
 	let cltv_expiry_delta: u32 = 144;
-	let payment_size_msat = Some(1_000_000);
-	let fee_base_msat: u64 = 10_000;
+	let payment_size = Some(LightningAmount::from_msat(1_000_000));
+	let fee_base = LightningAmount::from_msat(10_000);
 
 	execute_lsps2_dance(
 		&lsps_nodes,
@@ -2043,8 +2040,8 @@ fn late_payment_forwarded_and_safe_after_force_close_does_not_broadcast() {
 		user_channel_id,
 		cltv_expiry_delta,
 		promise_secret,
-		payment_size_msat,
-		fee_base_msat,
+		payment_size,
+		fee_base,
 	);
 
 	let invoice = create_jit_invoice(
@@ -2052,7 +2049,7 @@ fn late_payment_forwarded_and_safe_after_force_close_does_not_broadcast() {
 		service_node_id,
 		intercept_scid,
 		cltv_expiry_delta,
-		payment_size_msat,
+		payment_size,
 		"late-safe",
 		3600,
 	)
@@ -2091,9 +2088,9 @@ fn late_payment_forwarded_and_safe_after_force_close_does_not_broadcast() {
 				.htlc_intercepted(
 					*requested_next_hop_scid,
 					*intercept_id,
-					*expected_outbound_amount_msat,
+					LightningAmount::from_msat(*expected_outbound_amount_msat),
 					invoice.payment_hash(),
-					*inbound_amount_msat,
+					LightningAmount::from_msat(*inbound_amount_msat),
 				)
 				.unwrap();
 		},
@@ -2107,7 +2104,7 @@ fn late_payment_forwarded_and_safe_after_force_close_does_not_broadcast() {
 		&service_node,
 		&client_node,
 		user_channel_id,
-		&(payment_size_msat.unwrap() - fee_base_msat),
+		Amount::from_sat(990_000),
 		false,
 	);
 
@@ -2150,7 +2147,9 @@ fn late_payment_forwarded_and_safe_after_force_close_does_not_broadcast() {
 	// Service now has PaymentForwarded. Record in JIT state but still not safe to broadcast.
 	let events = service_node.node.get_and_clear_pending_events();
 	let skimmed = match events[0].clone() {
-		Event::PaymentForwarded { skimmed_fee_msat, .. } => skimmed_fee_msat.unwrap_or(0),
+		Event::PaymentForwarded { skimmed_fee_msat, .. } => {
+			LightningAmount::from_msat(skimmed_fee_msat.unwrap_or(0))
+		},
 		other => panic!("Expected PaymentForwarded, got {:?}", other),
 	};
 	service_handler.payment_forwarded(channel_id, skimmed).unwrap();
@@ -2225,8 +2224,8 @@ fn htlc_timeout_before_client_claim_results_in_handling_failed() {
 	let intercept_scid = service_node.node.get_intercept_scid();
 	let user_channel_id = 44u128;
 	let cltv_expiry_delta: u32 = 144;
-	let payment_size_msat = Some(1_000_000);
-	let fee_base_msat: u64 = 10_000;
+	let payment_size = Some(LightningAmount::from_msat(1_000_000));
+	let fee_base = LightningAmount::from_msat(10_000);
 
 	execute_lsps2_dance(
 		&lsps_nodes,
@@ -2234,8 +2233,8 @@ fn htlc_timeout_before_client_claim_results_in_handling_failed() {
 		user_channel_id,
 		cltv_expiry_delta,
 		promise_secret,
-		payment_size_msat,
-		fee_base_msat,
+		payment_size,
+		fee_base,
 	);
 
 	let invoice = create_jit_invoice(
@@ -2243,7 +2242,7 @@ fn htlc_timeout_before_client_claim_results_in_handling_failed() {
 		service_node_id,
 		intercept_scid,
 		cltv_expiry_delta,
-		payment_size_msat,
+		payment_size,
 		"timeout-before-claim",
 		3600,
 	)
@@ -2282,9 +2281,9 @@ fn htlc_timeout_before_client_claim_results_in_handling_failed() {
 				.htlc_intercepted(
 					*requested_next_hop_scid,
 					*intercept_id,
-					*expected_outbound_amount_msat,
+					LightningAmount::from_msat(*expected_outbound_amount_msat),
 					invoice.payment_hash(),
-					*inbound_amount_msat,
+					LightningAmount::from_msat(*inbound_amount_msat),
 				)
 				.unwrap();
 		},
@@ -2292,14 +2291,14 @@ fn htlc_timeout_before_client_claim_results_in_handling_failed() {
 	}
 
 	// Create and mark broadcast safe so the channel is fully ready
-	let expected_outbound_amount_msat = payment_size_msat.unwrap() - fee_base_msat;
+	let channel_value = Amount::from_sat(990_000);
 	let (channel_id, _funding_tx) = create_channel_with_manual_broadcast(
 		&service_node_id,
 		&client_node_id,
 		&service_node,
 		&client_node,
 		user_channel_id,
-		&expected_outbound_amount_msat,
+		channel_value,
 		true,
 	);
 
@@ -2561,9 +2560,9 @@ fn client_trusts_lsp_partial_fee_does_not_trigger_broadcast() {
 	let intercept_scid = service_node.node.get_intercept_scid();
 	let user_channel_id = 42;
 	let cltv_expiry_delta: u32 = 144;
-	let payment_size_msat = Some(1_000_000);
+	let payment_size = Some(LightningAmount::from_msat(1_000_000));
 
-	let fee_base_msat: u64 = 10_000;
+	let fee_base = LightningAmount::from_msat(10_000);
 
 	execute_lsps2_dance(
 		&lsps_nodes,
@@ -2571,8 +2570,8 @@ fn client_trusts_lsp_partial_fee_does_not_trigger_broadcast() {
 		user_channel_id,
 		cltv_expiry_delta,
 		promise_secret,
-		payment_size_msat,
-		fee_base_msat,
+		payment_size,
+		fee_base,
 	);
 
 	let invoice = create_jit_invoice(
@@ -2580,7 +2579,7 @@ fn client_trusts_lsp_partial_fee_does_not_trigger_broadcast() {
 		service_node_id,
 		intercept_scid,
 		cltv_expiry_delta,
-		payment_size_msat,
+		payment_size,
 		"test partial fee",
 		3600,
 	)
@@ -2605,7 +2604,7 @@ fn client_trusts_lsp_partial_fee_does_not_trigger_broadcast() {
 
 	let events = service_node.inner.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
-	let (payment_hash, expected_outbound_amount_msat) = match &events[0] {
+	let payment_hash = match &events[0] {
 		Event::HTLCIntercepted {
 			intercept_id,
 			requested_next_hop_scid,
@@ -2619,12 +2618,12 @@ fn client_trusts_lsp_partial_fee_does_not_trigger_broadcast() {
 				.htlc_intercepted(
 					*requested_next_hop_scid,
 					*intercept_id,
-					*expected_outbound_amount_msat,
+					LightningAmount::from_msat(*expected_outbound_amount_msat),
 					*payment_hash,
-					*inbound_amount_msat,
+					LightningAmount::from_msat(*inbound_amount_msat),
 				)
 				.unwrap();
-			(*payment_hash, expected_outbound_amount_msat)
+			*payment_hash
 		},
 		other => panic!("Expected HTLCIntercepted, got {:?}", other),
 	};
@@ -2632,16 +2631,16 @@ fn client_trusts_lsp_partial_fee_does_not_trigger_broadcast() {
 	match service_node.liquidity_manager.next_event().unwrap() {
 		LiquidityEvent::LSPS2Service(LSPS2ServiceEvent::OpenChannel {
 			their_network_key,
-			amt_to_forward_msat,
-			opening_fee_msat,
+			amt_to_forward,
+			opening_fee,
 			user_channel_id: u,
 			intercept_scid: sc,
 		}) => {
 			assert_eq!(their_network_key, client_node_id);
 			assert_eq!(u, user_channel_id);
 			assert_eq!(sc, intercept_scid);
-			assert_eq!(opening_fee_msat, fee_base_msat);
-			assert_eq!(amt_to_forward_msat, payment_size_msat.unwrap() - fee_base_msat);
+			assert_eq!(opening_fee, fee_base);
+			assert_eq!(amt_to_forward, payment_size.unwrap() - fee_base);
 		},
 		other => panic!("Unexpected event: {:?}", other),
 	};
@@ -2650,13 +2649,14 @@ fn client_trusts_lsp_partial_fee_does_not_trigger_broadcast() {
 		.channel_needs_manual_broadcast(user_channel_id, &client_node_id)
 		.unwrap());
 
+	let channel_value = Amount::from_sat(1_000_000);
 	let (channel_id, _) = create_channel_with_manual_broadcast(
 		&service_node_id,
 		&client_node_id,
 		&service_node,
 		&client_node,
 		user_channel_id,
-		expected_outbound_amount_msat,
+		channel_value,
 		true,
 	);
 
@@ -2695,8 +2695,8 @@ fn client_trusts_lsp_partial_fee_does_not_trigger_broadcast() {
 
 	assert!(service_node.liquidity_manager.get_and_clear_pending_events().is_empty());
 
-	let partial_skim_msat = fee_base_msat - 1; // less than promised fee
-	service_handler.payment_forwarded(channel_id, partial_skim_msat).unwrap();
+	let partial_skim = fee_base - LightningAmount::ONE_MSAT; // less than promised fee
+	service_handler.payment_forwarded(channel_id, partial_skim).unwrap();
 
 	let broadcasted = service_node.inner.tx_broadcaster.txn_broadcasted.lock().unwrap();
 	assert!(broadcasted.is_empty(), "There should be no broadcasted txs yet");

@@ -58,7 +58,7 @@ fn list_protocols_integration_test() {
 	};
 
 	let lsps2_client_config = LSPS2ClientConfig::default();
-	let lsps1_client_config: LSPS1ClientConfig = LSPS1ClientConfig { max_channel_fees_msat: None };
+	let lsps1_client_config: LSPS1ClientConfig = LSPS1ClientConfig { max_channel_fees: None };
 	let lsps5_client_config = LSPS5ClientConfig::default();
 	let client_config = LiquidityClientConfig {
 		lsps1_client_config: Some(lsps1_client_config),

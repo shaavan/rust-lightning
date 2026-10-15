@@ -23,9 +23,10 @@ use serde::{Deserialize, Serialize};
 
 use lightning::impl_ser_tlv_based;
 use lightning::util::scid_utils;
+use lightning_types::amount::LightningAmount;
 
 use crate::lsps0::ser::{
-	string_amount, string_amount_option, LSPSDateTime, LSPSMessage, LSPSRequestId,
+	string_msat_amount, string_msat_amount_option, LSPSDateTime, LSPSMessage, LSPSRequestId,
 	LSPSResponseError,
 };
 use crate::utils;
@@ -52,7 +53,7 @@ pub struct LSPS2GetInfoRequest {
 /// into an [`LSPS2OpeningFeeParams`] for transit over the wire.
 pub struct LSPS2RawOpeningFeeParams {
 	/// The minimum fee required for the channel open.
-	pub min_fee_msat: u64,
+	pub min_fee: LightningAmount,
 	/// A fee proportional to the size of the initial payment.
 	pub proportional: u32,
 	/// An [`ISO8601`](https://www.iso.org/iso-8601-date-and-time-format.html) formatted date for which these params are valid.
@@ -62,9 +63,9 @@ pub struct LSPS2RawOpeningFeeParams {
 	/// The maximum number of blocks that the client is allowed to set its `to_self_delay` parameter.
 	pub max_client_to_self_delay: u32,
 	/// The minimum payment size that the LSP will accept when opening a channel.
-	pub min_payment_size_msat: u64,
+	pub min_payment_size: LightningAmount,
 	/// The maximum payment size that the LSP will accept when opening a channel.
-	pub max_payment_size_msat: u64,
+	pub max_payment_size: LightningAmount,
 }
 
 impl LSPS2RawOpeningFeeParams {
@@ -73,23 +74,23 @@ impl LSPS2RawOpeningFeeParams {
 	) -> LSPS2OpeningFeeParams {
 		let mut hmac = HmacEngine::<Sha256>::new(promise_secret);
 		hmac.input(&counterparty_node_id.serialize());
-		hmac.input(&self.min_fee_msat.to_be_bytes());
+		hmac.input(&self.min_fee.to_msat().to_be_bytes());
 		hmac.input(&self.proportional.to_be_bytes());
 		hmac.input(self.valid_until.to_rfc3339().as_bytes());
 		hmac.input(&self.min_lifetime.to_be_bytes());
 		hmac.input(&self.max_client_to_self_delay.to_be_bytes());
-		hmac.input(&self.min_payment_size_msat.to_be_bytes());
-		hmac.input(&self.max_payment_size_msat.to_be_bytes());
+		hmac.input(&self.min_payment_size.to_msat().to_be_bytes());
+		hmac.input(&self.max_payment_size.to_msat().to_be_bytes());
 		let promise_bytes = Hmac::from_engine(hmac).to_byte_array();
 		let promise = utils::hex_str(&promise_bytes[..]);
 		LSPS2OpeningFeeParams {
-			min_fee_msat: self.min_fee_msat,
+			min_fee: self.min_fee,
 			proportional: self.proportional,
 			valid_until: self.valid_until,
 			min_lifetime: self.min_lifetime,
 			max_client_to_self_delay: self.max_client_to_self_delay,
-			min_payment_size_msat: self.min_payment_size_msat,
-			max_payment_size_msat: self.max_payment_size_msat,
+			min_payment_size: self.min_payment_size,
+			max_payment_size: self.max_payment_size,
 			promise,
 		}
 	}
@@ -103,8 +104,8 @@ impl LSPS2RawOpeningFeeParams {
 /// the promise using the secret. Once verified they can be confident it was not modified by the client.
 pub struct LSPS2OpeningFeeParams {
 	/// The minimum fee required for the channel open.
-	#[serde(with = "string_amount")]
-	pub min_fee_msat: u64,
+	#[serde(rename = "min_fee_msat", with = "string_msat_amount")]
+	pub min_fee: LightningAmount,
 	/// A fee proportional to the size of the initial payment.
 	pub proportional: u32,
 	/// An [`ISO8601`](https://www.iso.org/iso-8601-date-and-time-format.html) formatted date for which these params are valid.
@@ -114,23 +115,23 @@ pub struct LSPS2OpeningFeeParams {
 	/// The maximum number of blocks that the client is allowed to set its `to_self_delay` parameter.
 	pub max_client_to_self_delay: u32,
 	/// The minimum payment size that the LSP will accept when opening a channel.
-	#[serde(with = "string_amount")]
-	pub min_payment_size_msat: u64,
+	#[serde(rename = "min_payment_size_msat", with = "string_msat_amount")]
+	pub min_payment_size: LightningAmount,
 	/// The maximum payment size that the LSP will accept when opening a channel.
-	#[serde(with = "string_amount")]
-	pub max_payment_size_msat: u64,
+	#[serde(rename = "max_payment_size_msat", with = "string_msat_amount")]
+	pub max_payment_size: LightningAmount,
 	/// The HMAC used to verify the authenticity of these parameters.
 	pub promise: String,
 }
 
 impl_ser_tlv_based!(LSPS2OpeningFeeParams, {
-	(0, min_fee_msat, required),
+	(0, min_fee, required),
 	(2, proportional, required),
 	(4, valid_until, required),
 	(6, min_lifetime, required),
 	(8, max_client_to_self_delay, required),
-	(10, min_payment_size_msat, required),
-	(12, max_payment_size_msat, required),
+	(10, min_payment_size, required),
+	(12, max_payment_size, required),
 	(14, promise, required),
 });
 
@@ -149,8 +150,8 @@ pub struct LSPS2BuyRequest {
 	/// The size of the initial payment you expect to receive.
 	#[serde(default)]
 	#[serde(skip_serializing_if = "Option::is_none")]
-	#[serde(with = "string_amount_option")]
-	pub payment_size_msat: Option<u64>,
+	#[serde(rename = "payment_size_msat", with = "string_msat_amount_option")]
+	pub payment_size: Option<LightningAmount>,
 }
 
 /// A newtype that holds a `short_channel_id` in human readable format of BBBxTTTx000.
@@ -257,22 +258,22 @@ mod tests {
 
 	#[test]
 	fn into_opening_fee_params_produces_valid_promise() {
-		let min_fee_msat = 100;
+		let min_fee = LightningAmount::from_msat(100);
 		let proportional = 21;
 		let valid_until = LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap();
 		let min_lifetime = 144;
 		let max_client_to_self_delay = 128;
-		let min_payment_size_msat = 1;
-		let max_payment_size_msat = 100_000_000;
+		let min_payment_size = LightningAmount::from_msat(1);
+		let max_payment_size = LightningAmount::from_msat(100_000_000);
 
 		let raw = LSPS2RawOpeningFeeParams {
-			min_fee_msat,
+			min_fee,
 			proportional,
 			valid_until: valid_until.into(),
 			min_lifetime,
 			max_client_to_self_delay,
-			min_payment_size_msat,
-			max_payment_size_msat,
+			min_payment_size,
+			max_payment_size,
 		};
 
 		let promise_secret = [1u8; 32];
@@ -283,35 +284,35 @@ mod tests {
 
 		let opening_fee_params = raw.into_opening_fee_params(&promise_secret, &client_node_id);
 
-		assert_eq!(opening_fee_params.min_fee_msat, min_fee_msat);
+		assert_eq!(opening_fee_params.min_fee, min_fee);
 		assert_eq!(opening_fee_params.proportional, proportional);
 		assert_eq!(opening_fee_params.valid_until, valid_until);
 		assert_eq!(opening_fee_params.min_lifetime, min_lifetime);
 		assert_eq!(opening_fee_params.max_client_to_self_delay, max_client_to_self_delay);
-		assert_eq!(opening_fee_params.min_payment_size_msat, min_payment_size_msat);
-		assert_eq!(opening_fee_params.max_payment_size_msat, max_payment_size_msat);
+		assert_eq!(opening_fee_params.min_payment_size, min_payment_size);
+		assert_eq!(opening_fee_params.max_payment_size, max_payment_size);
 
 		assert!(is_valid_opening_fee_params(&opening_fee_params, &promise_secret, &client_node_id));
 	}
 
 	#[test]
 	fn changing_single_field_produced_invalid_params() {
-		let min_fee_msat = 100;
+		let min_fee = LightningAmount::from_msat(100);
 		let proportional = 21;
 		let valid_until = LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap();
 		let min_lifetime = 144;
 		let max_client_to_self_delay = 128;
-		let min_payment_size_msat = 1;
-		let max_payment_size_msat = 100_000_000;
+		let min_payment_size = LightningAmount::from_msat(1);
+		let max_payment_size = LightningAmount::from_msat(100_000_000);
 
 		let raw = LSPS2RawOpeningFeeParams {
-			min_fee_msat,
+			min_fee,
 			proportional,
 			valid_until,
 			min_lifetime,
 			max_client_to_self_delay,
-			min_payment_size_msat,
-			max_payment_size_msat,
+			min_payment_size,
+			max_payment_size,
 		};
 
 		let promise_secret = [1u8; 32];
@@ -321,7 +322,7 @@ mod tests {
 		);
 
 		let mut opening_fee_params = raw.into_opening_fee_params(&promise_secret, &client_node_id);
-		opening_fee_params.min_fee_msat = min_fee_msat + 1;
+		opening_fee_params.min_fee = min_fee + LightningAmount::ONE_MSAT;
 		assert!(!is_valid_opening_fee_params(
 			&opening_fee_params,
 			&promise_secret,
@@ -331,22 +332,22 @@ mod tests {
 
 	#[test]
 	fn wrong_secret_produced_invalid_params() {
-		let min_fee_msat = 100;
+		let min_fee = LightningAmount::from_msat(100);
 		let proportional = 21;
 		let valid_until = LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap();
 		let min_lifetime = 144;
 		let max_client_to_self_delay = 128;
-		let min_payment_size_msat = 1;
-		let max_payment_size_msat = 100_000_000;
+		let min_payment_size = LightningAmount::from_msat(1);
+		let max_payment_size = LightningAmount::from_msat(100_000_000);
 
 		let raw = LSPS2RawOpeningFeeParams {
-			min_fee_msat,
+			min_fee,
 			proportional,
 			valid_until,
 			min_lifetime,
 			max_client_to_self_delay,
-			min_payment_size_msat,
-			max_payment_size_msat,
+			min_payment_size,
+			max_payment_size,
 		};
 
 		let promise_secret = [1u8; 32];
@@ -363,22 +364,22 @@ mod tests {
 
 	#[test]
 	fn client_mismatch_produced_invalid_params() {
-		let min_fee_msat = 100;
+		let min_fee = LightningAmount::from_msat(100);
 		let proportional = 21;
 		let valid_until = LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap();
 		let min_lifetime = 144;
 		let max_client_to_self_delay = 128;
-		let min_payment_size_msat = 1;
-		let max_payment_size_msat = 100_000_000;
+		let min_payment_size = LightningAmount::from_msat(1);
+		let max_payment_size = LightningAmount::from_msat(100_000_000);
 
 		let raw = LSPS2RawOpeningFeeParams {
-			min_fee_msat,
+			min_fee,
 			proportional,
 			valid_until,
 			min_lifetime,
 			max_client_to_self_delay,
-			min_payment_size_msat,
-			max_payment_size_msat,
+			min_payment_size,
+			max_payment_size,
 		};
 
 		let promise_secret = [1u8; 32];
@@ -406,22 +407,22 @@ mod tests {
 	#[cfg(feature = "std")]
 	// TODO: We need to find a way to check expiry times in no-std builds.
 	fn expired_params_produces_invalid_params() {
-		let min_fee_msat = 100;
+		let min_fee = LightningAmount::from_msat(100);
 		let proportional = 21;
 		let valid_until = LSPSDateTime::from_str("2023-05-20T08:30:45Z").unwrap();
 		let min_lifetime = 144;
 		let max_client_to_self_delay = 128;
-		let min_payment_size_msat = 1;
-		let max_payment_size_msat = 100_000_000;
+		let min_payment_size = LightningAmount::from_msat(1);
+		let max_payment_size = LightningAmount::from_msat(100_000_000);
 
 		let raw = LSPS2RawOpeningFeeParams {
-			min_fee_msat,
+			min_fee,
 			proportional,
 			valid_until,
 			min_lifetime,
 			max_client_to_self_delay,
-			min_payment_size_msat,
-			max_payment_size_msat,
+			min_payment_size,
+			max_payment_size,
 		};
 
 		let promise_secret = [1u8; 32];
@@ -440,22 +441,22 @@ mod tests {
 
 	#[test]
 	fn buy_request_serialization() {
-		let min_fee_msat = 100;
+		let min_fee = LightningAmount::from_msat(100);
 		let proportional = 21;
 		let valid_until = LSPSDateTime::from_str("2023-05-20T08:30:45Z").unwrap();
 		let min_lifetime = 144;
 		let max_client_to_self_delay = 128;
-		let min_payment_size_msat = 1;
-		let max_payment_size_msat = 100_000_000;
+		let min_payment_size = LightningAmount::from_msat(1);
+		let max_payment_size = LightningAmount::from_msat(100_000_000);
 
 		let raw = LSPS2RawOpeningFeeParams {
-			min_fee_msat,
+			min_fee,
 			proportional,
 			valid_until,
 			min_lifetime,
 			max_client_to_self_delay,
-			min_payment_size_msat,
-			max_payment_size_msat,
+			min_payment_size,
+			max_payment_size,
 		};
 
 		let promise_secret = [1u8; 32];
@@ -469,22 +470,40 @@ mod tests {
 		assert_eq!(json_str, serde_json::json!(opening_fee_params).to_string());
 		assert_eq!(opening_fee_params, serde_json::from_str(json_str).unwrap());
 
-		let payment_size_msat = Some(1234);
+		use lightning::util::ser::{BigSize, Readable, Writeable};
+		let encoded = opening_fee_params.encode();
+		let mut reader = &encoded[..];
+		let length = BigSize::read(&mut reader).unwrap();
+		assert_eq!(length.0, reader.len() as u64);
+		let mut amounts = Vec::new();
+		while !reader.is_empty() {
+			let field = BigSize::read(&mut reader).unwrap().0;
+			let length = BigSize::read(&mut reader).unwrap().0 as usize;
+			let (value, remaining) = reader.split_at(length);
+			if matches!(field, 0 | 10 | 12) {
+				amounts.push((field, u64::from_be_bytes(value.try_into().unwrap())));
+			}
+			reader = remaining;
+		}
+		assert_eq!(amounts, vec![(0, 100), (10, 1), (12, 100_000_000)]);
+		assert_eq!(LSPS2OpeningFeeParams::read(&mut &encoded[..]).unwrap(), opening_fee_params);
+
+		let payment_size = Some(LightningAmount::from_msat(1234));
 		let buy_request_fixed =
-			LSPS2BuyRequest { opening_fee_params: opening_fee_params.clone(), payment_size_msat };
+			LSPS2BuyRequest { opening_fee_params: opening_fee_params.clone(), payment_size };
 		let json_str = r#"{"opening_fee_params":{"max_client_to_self_delay":128,"max_payment_size_msat":"100000000","min_fee_msat":"100","min_lifetime":144,"min_payment_size_msat":"1","promise":"75eb57db4c37dc092a37f1d2e0026c5ff36a7834a717ea97c41d91a8d5b50ce8","proportional":21,"valid_until":"2023-05-20T08:30:45Z"},"payment_size_msat":"1234"}"#;
 		assert_eq!(json_str, serde_json::json!(buy_request_fixed).to_string());
 		assert_eq!(buy_request_fixed, serde_json::from_str(json_str).unwrap());
 
-		let payment_size_msat = None;
-		let buy_request_variable = LSPS2BuyRequest { opening_fee_params, payment_size_msat };
+		let payment_size = None;
+		let buy_request_variable = LSPS2BuyRequest { opening_fee_params, payment_size };
 
-		// Check we skip serialization if payment_size_msat is None.
+		// Check we skip serialization if payment_size is None.
 		let json_str = r#"{"opening_fee_params":{"max_client_to_self_delay":128,"max_payment_size_msat":"100000000","min_fee_msat":"100","min_lifetime":144,"min_payment_size_msat":"1","promise":"75eb57db4c37dc092a37f1d2e0026c5ff36a7834a717ea97c41d91a8d5b50ce8","proportional":21,"valid_until":"2023-05-20T08:30:45Z"}}"#;
 		assert_eq!(json_str, serde_json::json!(buy_request_variable).to_string());
 		assert_eq!(buy_request_variable, serde_json::from_str(json_str).unwrap());
 
-		// Check we still deserialize correctly if payment_size_msat is 'null'.
+		// Check we still deserialize correctly if payment_size is 'null'.
 		let json_str = r#"{"opening_fee_params":{"max_client_to_self_delay":128,"max_payment_size_msat":"100000000","min_fee_msat":"100","min_lifetime":144,"min_payment_size_msat":"1","promise":"75eb57db4c37dc092a37f1d2e0026c5ff36a7834a717ea97c41d91a8d5b50ce8","proportional":21,"valid_until":"2023-05-20T08:30:45Z"},"payment_size_msat":null}"#;
 		assert_eq!(buy_request_variable, serde_json::from_str(json_str).unwrap());
 	}

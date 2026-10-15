@@ -52,6 +52,7 @@ use lightning_invoice::Bolt11Invoice;
 
 use crate::chain::ClaimId;
 use crate::ln::msgs::{DecodeError, SerialId};
+use crate::types::amount::LightningAmount;
 use crate::types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use crate::types::string::UntrustedString;
 use crate::util::byte_utils::{be48_to_array, slice_to_be48};
@@ -1401,6 +1402,19 @@ impl Readable for Amount {
 	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
 		let amount: u64 = Readable::read(r)?;
 		Ok(Amount::from_sat(amount))
+	}
+}
+
+impl Writeable for LightningAmount {
+	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		self.to_msat().write(w)
+	}
+}
+
+impl Readable for LightningAmount {
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		let amount: u64 = Readable::read(r)?;
+		Ok(LightningAmount::from_msat(amount))
 	}
 }
 

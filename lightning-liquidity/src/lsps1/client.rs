@@ -31,6 +31,8 @@ use lightning::sign::EntropySource;
 use lightning::util::logger::Level;
 use lightning::util::persist::KVStore;
 
+use lightning_types::amount::LightningAmount;
+
 use bitcoin::secp256k1::PublicKey;
 use bitcoin::Address;
 
@@ -46,7 +48,7 @@ fn invalid_amounts_error() -> LSPSResponseError {
 #[derive(Clone, Debug)]
 pub struct LSPS1ClientConfig {
 	/// The maximally allowed channel fees.
-	pub max_channel_fees_msat: Option<u64>,
+	pub max_channel_fees: Option<LightningAmount>,
 }
 
 #[derive(Default)]

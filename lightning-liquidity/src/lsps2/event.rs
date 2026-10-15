@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 use bitcoin::secp256k1::PublicKey;
 
 use lightning::impl_ser_tlv_based_enum;
+use lightning_types::amount::LightningAmount;
 
 /// An event which an LSPS2 client should take some action in response to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,7 +66,7 @@ pub enum LSPS2ClientEvent {
 		/// The `cltv_expiry_delta` to use in the route hint.
 		cltv_expiry_delta: u32,
 		/// The initial payment size you specified.
-		payment_size_msat: Option<u64>,
+		payment_size: Option<LightningAmount>,
 	},
 	/// A request previously issued via [`LSPS2ClientHandler::request_opening_params`]
 	/// failed as the LSP returned an error response.
@@ -135,8 +136,8 @@ pub enum LSPS2ServiceEvent {
 	/// A client has selected a opening fee parameter to use and would like to
 	/// purchase a channel with an optional initial payment size.
 	///
-	/// If `payment_size_msat` is [`Option::Some`] then the payer is allowed to use MPP.
-	/// If `payment_size_msat` is [`Option::None`] then the payer cannot use MPP.
+	/// If `payment_size` is [`Option::Some`] then the payer is allowed to use MPP.
+	/// If `payment_size` is [`Option::None`] then the payer cannot use MPP.
 	///
 	/// You must generate a `cltv_expiry_delta` and obtain an intercept scid using
 	/// [`ChannelManager::get_intercept_scid`] for them to use and then call
@@ -157,7 +158,7 @@ pub enum LSPS2ServiceEvent {
 		/// The channel parameters they have selected.
 		opening_fee_params: LSPS2OpeningFeeParams,
 		/// The size of the initial payment they would like to receive.
-		payment_size_msat: Option<u64>,
+		payment_size: Option<LightningAmount>,
 	},
 	/// You should open a channel using [`ChannelManager::create_channel`].
 	///
@@ -171,9 +172,9 @@ pub enum LSPS2ServiceEvent {
 		/// The node to open channel with.
 		their_network_key: PublicKey,
 		/// The amount to forward after fees.
-		amt_to_forward_msat: u64,
+		amt_to_forward: LightningAmount,
 		/// The fee earned for opening the channel.
-		opening_fee_msat: u64,
+		opening_fee: LightningAmount,
 		/// A user specified id used to track channel open.
 		user_channel_id: u128,
 		/// The intercept short channel id to use in the route hint.
@@ -191,12 +192,12 @@ impl_ser_tlv_based_enum!(LSPS2ServiceEvent,
 		(0, request_id, required),
 		(2, counterparty_node_id, required),
 		(4, opening_fee_params, required),
-		(6, payment_size_msat, option),
+		(6, payment_size, option),
 	},
 	(4, OpenChannel) => {
 		(0, their_network_key, required),
-		(2, amt_to_forward_msat, required),
-		(4, opening_fee_msat, required),
+		(2, amt_to_forward, required),
+		(4, opening_fee, required),
 		(6, user_channel_id, required),
 		(8, intercept_scid, required),
 	}

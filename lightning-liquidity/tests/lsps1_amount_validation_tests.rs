@@ -118,7 +118,7 @@ fn setup_nodes<'a, 'b, 'c>(nodes: Vec<Node<'a, 'b, 'c>>) -> LSPSNodes<'a, 'b, 'c
 		advertise_service: true,
 	};
 	let client_config = LiquidityClientConfig {
-		lsps1_client_config: Some(LSPS1ClientConfig { max_channel_fees_msat: None }),
+		lsps1_client_config: Some(LSPS1ClientConfig { max_channel_fees: None }),
 		lsps2_client_config: None,
 		lsps5_client_config: None,
 	};

@@ -50,6 +50,7 @@ use lightning::util::logger::Level;
 use lightning::util::ser::Writeable;
 use lightning::{impl_ser_tlv_based, impl_ser_tlv_based_enum};
 
+use lightning_types::amount::LightningAmount;
 use lightning_types::payment::PaymentHash;
 
 use bitcoin::secp256k1::PublicKey;
@@ -81,15 +82,15 @@ pub struct LSPS2ServiceConfig {
 /// This will be provided in the `OpenChannel` event.
 #[derive(Clone, Debug, PartialEq)]
 struct OpenChannelParams {
-	opening_fee_msat: u64,
-	amt_to_forward_msat: u64,
+	opening_fee: LightningAmount,
+	amt_to_forward: LightningAmount,
 }
 
 /// A payment that will be forwarded while skimming the given JIT channel opening fee.
 #[derive(Clone, Debug, PartialEq)]
 struct FeePayment {
 	htlcs: Vec<InterceptedHTLC>,
-	opening_fee_msat: u64,
+	opening_fee: LightningAmount,
 }
 
 #[derive(Debug)]
@@ -198,20 +199,24 @@ enum OutboundJITChannelState {
 	PendingInitialPayment { payment_queue: PaymentQueue },
 	/// An initial payment of sufficient size was intercepted to the JIT channel SCID, triggering the
 	/// opening of the channel. We are awaiting the completion of the channel establishment.
-	PendingChannelOpen { payment_queue: PaymentQueue, opening_fee_msat: u64 },
+	PendingChannelOpen { payment_queue: PaymentQueue, opening_fee: LightningAmount },
 	/// The channel is open and a payment was forwarded while skimming the JIT channel fee.
 	/// No further payments can be forwarded until the pending payment succeeds or fails, as we need
 	/// to know whether the JIT channel fee needs to be skimmed from a next payment or not.
 	PendingPaymentForward {
 		payment_queue: PaymentQueue,
-		opening_fee_msat: u64,
+		opening_fee: LightningAmount,
 		channel_id: ChannelId,
 	},
 	/// The channel is open, no payment is currently being forwarded, and the JIT channel fee still
 	/// needs to be paid. This state can occur when the initial payment fails, e.g. due to a
 	/// prepayment probe. We are awaiting a next payment of sufficient size to forward and skim the
 	/// JIT channel fee.
-	PendingPayment { payment_queue: PaymentQueue, opening_fee_msat: u64, channel_id: ChannelId },
+	PendingPayment {
+		payment_queue: PaymentQueue,
+		opening_fee: LightningAmount,
+		channel_id: ChannelId,
+	},
 	/// The channel is open and a payment was successfully forwarded while skimming the JIT channel
 	/// fee. Any subsequent HTLCs can be forwarded without additional logic.
 	PaymentForwarded { channel_id: ChannelId },
@@ -223,63 +228,61 @@ impl OutboundJITChannelState {
 	}
 
 	fn htlc_intercepted(
-		&mut self, opening_fee_params: &LSPS2OpeningFeeParams, payment_size_msat: &Option<u64>,
-		htlc: InterceptedHTLC,
+		&mut self, opening_fee_params: &LSPS2OpeningFeeParams,
+		payment_size: &Option<LightningAmount>, htlc: InterceptedHTLC,
 	) -> Result<Option<HTLCInterceptedAction>, ChannelStateError> {
 		match self {
 			OutboundJITChannelState::PendingInitialPayment { payment_queue } => {
-				let (total_expected_outbound_amount_msat, num_htlcs) = payment_queue.add_htlc(htlc);
+				let (total_expected_outbound_amount, num_htlcs) = payment_queue.add_htlc(htlc);
 
-				let (expected_payment_size_msat, mpp_mode) =
-					if let Some(payment_size_msat) = payment_size_msat {
-						(*payment_size_msat, true)
-					} else {
-						debug_assert_eq!(num_htlcs, 1);
-						if num_htlcs != 1 {
-							return Err(ChannelStateError(
+				let (expected_payment_size, mpp_mode) = if let Some(payment_size) = payment_size {
+					(*payment_size, true)
+				} else {
+					debug_assert_eq!(num_htlcs, 1);
+					if num_htlcs != 1 {
+						return Err(ChannelStateError(
 								"Paying via multiple HTLCs is disallowed in \"no-MPP+var-invoice\" mode.".to_string()
 							));
-						}
-						(total_expected_outbound_amount_msat, false)
-					};
+					}
+					(total_expected_outbound_amount, false)
+				};
 
-				if expected_payment_size_msat < opening_fee_params.min_payment_size_msat
-					|| expected_payment_size_msat > opening_fee_params.max_payment_size_msat
+				if expected_payment_size < opening_fee_params.min_payment_size
+					|| expected_payment_size > opening_fee_params.max_payment_size
 				{
 					return Err(ChannelStateError(
-							format!("Payment size violates our limits: expected_payment_size_msat = {}, min_payment_size_msat = {}, max_payment_size_msat = {}",
-									expected_payment_size_msat,
-									opening_fee_params.min_payment_size_msat,
-									opening_fee_params.max_payment_size_msat
+							format!("Payment size violates our limits: expected_payment_size = {}, min_payment_size = {}, max_payment_size = {}",
+									expected_payment_size,
+									opening_fee_params.min_payment_size,
+									opening_fee_params.max_payment_size
 							)));
 				}
 
-				let opening_fee_msat = compute_opening_fee(
-					expected_payment_size_msat,
-					opening_fee_params.min_fee_msat,
+				let opening_fee = compute_opening_fee(
+					expected_payment_size,
+					opening_fee_params.min_fee,
 					opening_fee_params.proportional.into(),
 				).ok_or(ChannelStateError(
-					format!("Could not compute valid opening fee with min_fee_msat = {}, proportional = {}, and expected_payment_size_msat = {}",
-						opening_fee_params.min_fee_msat,
+					format!("Could not compute valid opening fee with min_fee = {}, proportional = {}, and expected_payment_size = {}",
+						opening_fee_params.min_fee,
 						opening_fee_params.proportional,
-						expected_payment_size_msat
+						expected_payment_size
 					))
 				)?;
 
-				let amt_to_forward_msat =
-					expected_payment_size_msat.saturating_sub(opening_fee_msat);
+				let amt_to_forward = expected_payment_size.saturating_sub(opening_fee);
 
 				// Go ahead and open the channel if we intercepted sufficient HTLCs.
-				if total_expected_outbound_amount_msat >= expected_payment_size_msat
-					&& amt_to_forward_msat > 0
+				if total_expected_outbound_amount >= expected_payment_size
+					&& amt_to_forward > LightningAmount::ZERO
 				{
 					*self = OutboundJITChannelState::PendingChannelOpen {
 						payment_queue: core::mem::take(payment_queue),
-						opening_fee_msat,
+						opening_fee,
 					};
 					let open_channel = HTLCInterceptedAction::OpenChannel(OpenChannelParams {
-						opening_fee_msat,
-						amt_to_forward_msat,
+						opening_fee,
+						amt_to_forward,
 					});
 					Ok(Some(open_channel))
 				} else {
@@ -295,51 +298,47 @@ impl OutboundJITChannelState {
 					}
 				}
 			},
-			OutboundJITChannelState::PendingChannelOpen { payment_queue, opening_fee_msat } => {
+			OutboundJITChannelState::PendingChannelOpen { payment_queue, opening_fee } => {
 				let mut payment_queue = core::mem::take(payment_queue);
 				payment_queue.add_htlc(htlc);
 				*self = OutboundJITChannelState::PendingChannelOpen {
 					payment_queue,
-					opening_fee_msat: *opening_fee_msat,
+					opening_fee: *opening_fee,
 				};
 				Ok(None)
 			},
 			OutboundJITChannelState::PendingPaymentForward {
 				payment_queue,
-				opening_fee_msat,
+				opening_fee,
 				channel_id,
 			} => {
 				let mut payment_queue = core::mem::take(payment_queue);
 				payment_queue.add_htlc(htlc);
 				*self = OutboundJITChannelState::PendingPaymentForward {
 					payment_queue,
-					opening_fee_msat: *opening_fee_msat,
+					opening_fee: *opening_fee,
 					channel_id: *channel_id,
 				};
 				Ok(None)
 			},
-			OutboundJITChannelState::PendingPayment {
-				payment_queue,
-				opening_fee_msat,
-				channel_id,
-			} => {
+			OutboundJITChannelState::PendingPayment { payment_queue, opening_fee, channel_id } => {
 				let mut payment_queue = core::mem::take(payment_queue);
 				payment_queue.add_htlc(htlc);
-				if let Some(entry) = payment_queue.pop_greater_than_msat(*opening_fee_msat) {
+				if let Some(entry) = payment_queue.pop_greater_than(*opening_fee) {
 					let forward_payment = HTLCInterceptedAction::ForwardPayment(
 						*channel_id,
-						FeePayment { htlcs: entry.htlcs, opening_fee_msat: *opening_fee_msat },
+						FeePayment { htlcs: entry.htlcs, opening_fee: *opening_fee },
 					);
 					*self = OutboundJITChannelState::PendingPaymentForward {
 						payment_queue,
-						opening_fee_msat: *opening_fee_msat,
+						opening_fee: *opening_fee,
 						channel_id: *channel_id,
 					};
 					Ok(Some(forward_payment))
 				} else {
 					*self = OutboundJITChannelState::PendingPayment {
 						payment_queue,
-						opening_fee_msat: *opening_fee_msat,
+						opening_fee: *opening_fee,
 						channel_id: *channel_id,
 					};
 					Ok(None)
@@ -357,15 +356,15 @@ impl OutboundJITChannelState {
 		&mut self, channel_id: ChannelId,
 	) -> Result<ForwardPaymentAction, ChannelStateError> {
 		match self {
-			OutboundJITChannelState::PendingChannelOpen { payment_queue, opening_fee_msat } => {
-				if let Some(entry) = payment_queue.pop_greater_than_msat(*opening_fee_msat) {
+			OutboundJITChannelState::PendingChannelOpen { payment_queue, opening_fee } => {
+				if let Some(entry) = payment_queue.pop_greater_than(*opening_fee) {
 					let forward_payment = ForwardPaymentAction(
 						channel_id,
-						FeePayment { htlcs: entry.htlcs, opening_fee_msat: *opening_fee_msat },
+						FeePayment { htlcs: entry.htlcs, opening_fee: *opening_fee },
 					);
 					*self = OutboundJITChannelState::PendingPaymentForward {
 						payment_queue: core::mem::take(payment_queue),
-						opening_fee_msat: *opening_fee_msat,
+						opening_fee: *opening_fee,
 						channel_id,
 					};
 					Ok(forward_payment)
@@ -387,37 +386,33 @@ impl OutboundJITChannelState {
 		match self {
 			OutboundJITChannelState::PendingPaymentForward {
 				payment_queue,
-				opening_fee_msat,
+				opening_fee,
 				channel_id,
 			} => {
-				if let Some(entry) = payment_queue.pop_greater_than_msat(*opening_fee_msat) {
+				if let Some(entry) = payment_queue.pop_greater_than(*opening_fee) {
 					let forward_payment = ForwardPaymentAction(
 						*channel_id,
-						FeePayment { htlcs: entry.htlcs, opening_fee_msat: *opening_fee_msat },
+						FeePayment { htlcs: entry.htlcs, opening_fee: *opening_fee },
 					);
 					*self = OutboundJITChannelState::PendingPaymentForward {
 						payment_queue: core::mem::take(payment_queue),
-						opening_fee_msat: *opening_fee_msat,
+						opening_fee: *opening_fee,
 						channel_id: *channel_id,
 					};
 					Ok(Some(forward_payment))
 				} else {
 					*self = OutboundJITChannelState::PendingPayment {
 						payment_queue: core::mem::take(payment_queue),
-						opening_fee_msat: *opening_fee_msat,
+						opening_fee: *opening_fee,
 						channel_id: *channel_id,
 					};
 					Ok(None)
 				}
 			},
-			OutboundJITChannelState::PendingPayment {
-				payment_queue,
-				opening_fee_msat,
-				channel_id,
-			} => {
+			OutboundJITChannelState::PendingPayment { payment_queue, opening_fee, channel_id } => {
 				*self = OutboundJITChannelState::PendingPayment {
 					payment_queue: core::mem::take(payment_queue),
-					opening_fee_msat: *opening_fee_msat,
+					opening_fee: *opening_fee,
 					channel_id: *channel_id,
 				};
 				Ok(None)
@@ -434,15 +429,15 @@ impl OutboundJITChannelState {
 	}
 
 	fn payment_forwarded(
-		&mut self, skimmed_fee_msat: u64,
+		&mut self, skimmed_fee: LightningAmount,
 	) -> Result<Option<ForwardHTLCsAction>, ChannelStateError> {
 		match self {
 			OutboundJITChannelState::PendingPaymentForward {
 				payment_queue,
 				channel_id,
-				opening_fee_msat,
+				opening_fee,
 			} => {
-				if skimmed_fee_msat >= *opening_fee_msat {
+				if skimmed_fee >= *opening_fee {
 					let mut pq = core::mem::take(payment_queue);
 					let forward_htlcs = ForwardHTLCsAction(*channel_id, pq.clear());
 					*self = OutboundJITChannelState::PaymentForwarded { channel_id: *channel_id };
@@ -450,7 +445,7 @@ impl OutboundJITChannelState {
 				} else {
 					*self = OutboundJITChannelState::PendingPaymentForward {
 						payment_queue: core::mem::take(payment_queue),
-						opening_fee_msat: *opening_fee_msat,
+						opening_fee: *opening_fee,
 						channel_id: *channel_id,
 					};
 					Ok(None)
@@ -474,16 +469,16 @@ impl_ser_tlv_based_enum!(OutboundJITChannelState,
 	},
 	(2, PendingChannelOpen) => {
 		(0, payment_queue, required),
-		(2, opening_fee_msat, required),
+		(2, opening_fee, required),
 	},
 	(4, PendingPaymentForward) => {
 		(0, payment_queue, required),
-		(2, opening_fee_msat, required),
+		(2, opening_fee, required),
 		(4, channel_id, required),
 	},
 	(6, PendingPayment) => {
 		(0, payment_queue, required),
-		(2, opening_fee_msat, required),
+		(2, opening_fee, required),
 		(4, channel_id, required),
 	},
 	(8, PaymentForwarded) => {
@@ -495,7 +490,7 @@ struct OutboundJITChannel {
 	state: OutboundJITChannelState,
 	user_channel_id: u128,
 	opening_fee_params: LSPS2OpeningFeeParams,
-	payment_size_msat: Option<u64>,
+	payment_size: Option<LightningAmount>,
 	trust_model: TrustModel,
 }
 
@@ -503,20 +498,20 @@ impl_ser_tlv_based!(OutboundJITChannel, {
 	(0, state, required),
 	(2, user_channel_id, required),
 	(4, opening_fee_params, required),
-	(6, payment_size_msat, option),
+	(6, payment_size, option),
 	(8, trust_model, required),
 });
 
 impl OutboundJITChannel {
 	fn new(
-		payment_size_msat: Option<u64>, opening_fee_params: LSPS2OpeningFeeParams,
+		payment_size: Option<LightningAmount>, opening_fee_params: LSPS2OpeningFeeParams,
 		user_channel_id: u128, client_trusts_lsp: bool,
 	) -> Self {
 		Self {
 			user_channel_id,
 			state: OutboundJITChannelState::new(),
 			opening_fee_params,
-			payment_size_msat,
+			payment_size,
 			trust_model: TrustModel::new(client_trusts_lsp),
 		}
 	}
@@ -525,7 +520,7 @@ impl OutboundJITChannel {
 		&mut self, htlc: InterceptedHTLC,
 	) -> Result<Option<HTLCInterceptedAction>, LightningError> {
 		let action =
-			self.state.htlc_intercepted(&self.opening_fee_params, &self.payment_size_msat, htlc)?;
+			self.state.htlc_intercepted(&self.opening_fee_params, &self.payment_size, htlc)?;
 		Ok(action)
 	}
 
@@ -542,9 +537,9 @@ impl OutboundJITChannel {
 	}
 
 	fn payment_forwarded(
-		&mut self, skimmed_fee_msat: u64,
+		&mut self, skimmed_fee: LightningAmount,
 	) -> Result<Option<ForwardHTLCsAction>, LightningError> {
-		let action = self.state.payment_forwarded(skimmed_fee_msat)?;
+		let action = self.state.payment_forwarded(skimmed_fee)?;
 		Ok(action)
 	}
 
@@ -875,11 +870,9 @@ where
 									)
 								})
 								.collect();
-						opening_fee_params_menu.sort_by(|a, b| {
-							match a.min_fee_msat.cmp(&b.min_fee_msat) {
-								CmpOrdering::Equal => a.proportional.cmp(&b.proportional),
-								other => other,
-							}
+						opening_fee_params_menu.sort_by(|a, b| match a.min_fee.cmp(&b.min_fee) {
+							CmpOrdering::Equal => a.proportional.cmp(&b.proportional),
+							other => other,
 						});
 						let response = LSPS2Response::GetInfo(LSPS2GetInfoResponse {
 							opening_fee_params_menu,
@@ -942,7 +935,7 @@ where
 						}
 
 						let outbound_jit_channel = OutboundJITChannel::new(
-							buy_request.payment_size_msat,
+							buy_request.payment_size,
 							buy_request.opening_fee_params,
 							user_channel_id,
 							client_trusts_lsp,
@@ -1001,14 +994,15 @@ where
 	///
 	/// Will return an error if the intercept scid does not match any of the ones we gave out.
 	///
-	/// Will fail the intercepted HTLC if its `expected_outbound_amount_msat` exceeds
-	/// `inbound_amount_msat`, i.e., if the payer asked us to forward more than it delivered.
+	/// Will fail the intercepted HTLC if its `expected_outbound_amount` exceeds
+	/// `inbound_amount`, i.e., if the payer asked us to forward more than it delivered.
 	///
 	/// [`Event::HTLCIntercepted`]: lightning::events::Event::HTLCIntercepted
 	/// [`LSPS2ServiceEvent::OpenChannel`]: crate::lsps2::event::LSPS2ServiceEvent::OpenChannel
 	pub async fn htlc_intercepted(
-		&self, intercept_scid: u64, intercept_id: InterceptId, expected_outbound_amount_msat: u64,
-		payment_hash: PaymentHash, inbound_amount_msat: u64,
+		&self, intercept_scid: u64, intercept_id: InterceptId,
+		expected_outbound_amount: LightningAmount, payment_hash: PaymentHash,
+		inbound_amount: LightningAmount,
 	) -> Result<(), APIError> {
 		let event_queue_notifier = self.pending_events.notifier();
 		let mut should_persist = None;
@@ -1023,34 +1017,34 @@ where
 					if let Some(jit_channel) =
 						peer_state.outbound_channels_by_intercept_scid.get_mut(&intercept_scid)
 					{
-						// `expected_outbound_amount_msat` is the `amt_to_forward` of the payer's
+						// `expected_outbound_amount` is the `amt_to_forward` of the payer's
 						// own onion, so it says nothing about what actually arrived. Everything
 						// below sizes channel opens and forwards from it, which would let a payer
 						// have us spend our own funds. Reject the HTLC here, before the state
 						// machine sees it, so neither the client's JIT channel nor anything
 						// already queued on it is disturbed -- the `Err` arm below would retire
 						// the intercept scid.
-						if expected_outbound_amount_msat > inbound_amount_msat {
+						if expected_outbound_amount > inbound_amount {
 							self.channel_manager.get_cm().fail_intercepted_htlc(intercept_id)?;
 							return Err(APIError::APIMisuseError {
 								err: format!(
-									"Intercepted HTLC {} declares {}msat to forward but delivered {}msat; failed back",
-									intercept_id, expected_outbound_amount_msat, inbound_amount_msat
+									"Intercepted HTLC {} declares {} to forward but delivered {}; failed back",
+									intercept_id, expected_outbound_amount, inbound_amount
 								),
 							});
 						}
 						should_persist = Some(*counterparty_node_id);
 						let htlc = InterceptedHTLC {
 							intercept_id,
-							expected_outbound_amount_msat,
+							expected_outbound_amount,
 							payment_hash,
 						};
 						match jit_channel.htlc_intercepted(htlc) {
 							Ok(Some(HTLCInterceptedAction::OpenChannel(open_channel_params))) => {
 								let event = LSPS2ServiceEvent::OpenChannel {
 									their_network_key: counterparty_node_id.clone(),
-									amt_to_forward_msat: open_channel_params.amt_to_forward_msat,
-									opening_fee_msat: open_channel_params.opening_fee_msat,
+									amt_to_forward: open_channel_params.amt_to_forward,
+									opening_fee: open_channel_params.opening_fee,
 									user_channel_id: jit_channel.user_channel_id,
 									intercept_scid,
 								};
@@ -1061,24 +1055,22 @@ where
 									intercept_id,
 									&channel_id,
 									*counterparty_node_id,
-									expected_outbound_amount_msat,
+									expected_outbound_amount.to_msat(),
 								)?;
 							},
 							Ok(Some(HTLCInterceptedAction::ForwardPayment(
 								channel_id,
-								FeePayment { opening_fee_msat, htlcs },
+								FeePayment { opening_fee, htlcs },
 							))) => {
-								let amounts_to_forward_msat =
-									calculate_amount_to_forward_per_htlc(&htlcs, opening_fee_msat);
+								let amounts_to_forward =
+									calculate_amount_to_forward_per_htlc(&htlcs, opening_fee);
 
-								for (intercept_id, amount_to_forward_msat) in
-									amounts_to_forward_msat
-								{
+								for (intercept_id, amount_to_forward) in amounts_to_forward {
 									self.channel_manager.get_cm().forward_intercepted_htlc(
 										intercept_id,
 										&channel_id,
 										*counterparty_node_id,
-										amount_to_forward_msat,
+										amount_to_forward.to_msat(),
 									)?;
 								}
 							},
@@ -1154,16 +1146,15 @@ where
 								match jit_channel.htlc_handling_failed() {
 									Ok(Some(ForwardPaymentAction(
 										channel_id,
-										FeePayment { opening_fee_msat, htlcs },
+										FeePayment { opening_fee, htlcs },
 									))) => {
-										let amounts_to_forward_msat =
+										let amounts_to_forward =
 											calculate_amount_to_forward_per_htlc(
 												&htlcs,
-												opening_fee_msat,
+												opening_fee,
 											);
 
-										for (intercept_id, amount_to_forward_msat) in
-											amounts_to_forward_msat
+										for (intercept_id, amount_to_forward) in amounts_to_forward
 										{
 											self.channel_manager
 												.get_cm()
@@ -1171,7 +1162,7 @@ where
 													intercept_id,
 													&channel_id,
 													*counterparty_node_id,
-													amount_to_forward_msat,
+													amount_to_forward.to_msat(),
 												)?;
 										}
 									},
@@ -1214,13 +1205,13 @@ where
 	/// were being held for that JIT channel are forwarded. In a `client_trusts_lsp` flow, once
 	/// the fee has been fully paid, the channel's funding transaction will be broadcasted.
 	///
-	/// Note that `next_channel_id` and `skimmed_fee_msat` are required to be provided.
+	/// Note that `next_channel_id` and `skimmed_fee` are required to be provided.
 	/// Therefore, the corresponding [`Event::PaymentForwarded`] events need to be generated and
 	/// serialized by LDK versions greater or equal to 0.0.122.
 	///
 	/// [`Event::PaymentForwarded`]: lightning::events::Event::PaymentForwarded
 	pub async fn payment_forwarded(
-		&self, next_channel_id: ChannelId, skimmed_fee_msat: u64,
+		&self, next_channel_id: ChannelId, skimmed_fee: LightningAmount,
 	) -> Result<(), APIError> {
 		let mut should_persist = None;
 		if let Some(counterparty_node_id) =
@@ -1238,14 +1229,14 @@ where
 						if let Some(jit_channel) =
 							peer_state.outbound_channels_by_intercept_scid.get_mut(&intercept_scid)
 						{
-							match jit_channel.payment_forwarded(skimmed_fee_msat) {
+							match jit_channel.payment_forwarded(skimmed_fee) {
 								Ok(Some(ForwardHTLCsAction(channel_id, htlcs))) => {
 									for htlc in htlcs {
 										self.channel_manager.get_cm().forward_intercepted_htlc(
 											htlc.intercept_id,
 											&channel_id,
 											*counterparty_node_id,
-											htlc.expected_outbound_amount_msat,
+											htlc.expected_outbound_amount.to_msat(),
 										)?;
 									}
 								},
@@ -1509,19 +1500,17 @@ where
 						match jit_channel.channel_ready(*channel_id) {
 							Ok(ForwardPaymentAction(
 								channel_id,
-								FeePayment { opening_fee_msat, htlcs },
+								FeePayment { opening_fee, htlcs },
 							)) => {
-								let amounts_to_forward_msat =
-									calculate_amount_to_forward_per_htlc(&htlcs, opening_fee_msat);
+								let amounts_to_forward =
+									calculate_amount_to_forward_per_htlc(&htlcs, opening_fee);
 
-								for (intercept_id, amount_to_forward_msat) in
-									amounts_to_forward_msat
-								{
+								for (intercept_id, amount_to_forward) in amounts_to_forward {
 									self.channel_manager.get_cm().forward_intercepted_htlc(
 										intercept_id,
 										&channel_id,
 										*counterparty_node_id,
-										amount_to_forward_msat,
+										amount_to_forward.to_msat(),
 									)?;
 								}
 							},
@@ -1612,8 +1601,8 @@ where
 	) -> Result<(), LightningError> {
 		let mut message_queue_notifier = self.pending_messages.notifier();
 		let event_queue_notifier = self.pending_events.notifier();
-		if let Some(payment_size_msat) = params.payment_size_msat {
-			if payment_size_msat < params.opening_fee_params.min_payment_size_msat {
+		if let Some(payment_size) = params.payment_size {
+			if payment_size < params.opening_fee_params.min_payment_size {
 				let response = LSPS2Response::BuyError(LSPSResponseError {
 					code: LSPS2_BUY_REQUEST_PAYMENT_SIZE_TOO_SMALL_ERROR_CODE,
 					message: "payment size is below our minimum supported payment size".to_string(),
@@ -1628,7 +1617,7 @@ where
 				});
 			}
 
-			if payment_size_msat > params.opening_fee_params.max_payment_size_msat {
+			if payment_size > params.opening_fee_params.max_payment_size {
 				let response = LSPS2Response::BuyError(LSPSResponseError {
 					code: LSPS2_BUY_REQUEST_PAYMENT_SIZE_TOO_LARGE_ERROR_CODE,
 					message: "payment size is above our maximum supported payment size".to_string(),
@@ -1643,12 +1632,12 @@ where
 			}
 
 			match compute_opening_fee(
-				payment_size_msat,
-				params.opening_fee_params.min_fee_msat,
+				payment_size,
+				params.opening_fee_params.min_fee,
 				params.opening_fee_params.proportional.into(),
 			) {
 				Some(opening_fee) => {
-					if opening_fee >= payment_size_msat {
+					if opening_fee >= payment_size {
 						let response = LSPS2Response::BuyError(LSPSResponseError {
 							code: LSPS2_BUY_REQUEST_PAYMENT_SIZE_TOO_SMALL_ERROR_CODE,
 							message: "payment size is too small to cover the opening fee"
@@ -1679,7 +1668,7 @@ where
 			}
 		}
 
-		// TODO: if payment_size_msat is specified, make sure our node has sufficient incoming liquidity from public network to receive it.
+		// TODO: if payment_size is specified, make sure our node has sufficient incoming liquidity from public network to receive it.
 		if !is_valid_opening_fee_params(
 			&params.opening_fee_params,
 			&self.config.promise_secret,
@@ -1721,7 +1710,7 @@ where
 			request_id,
 			counterparty_node_id: *counterparty_node_id,
 			opening_fee_params: params.opening_fee_params,
-			payment_size_msat: params.payment_size_msat,
+			payment_size: params.payment_size,
 		};
 		event_queue_notifier.enqueue(event);
 
@@ -2168,36 +2157,35 @@ where
 }
 
 fn calculate_amount_to_forward_per_htlc(
-	htlcs: &[InterceptedHTLC], total_fee_msat: u64,
-) -> Vec<(InterceptId, u64)> {
+	htlcs: &[InterceptedHTLC], total_fee: LightningAmount,
+) -> Vec<(InterceptId, LightningAmount)> {
 	// TODO: we should eventually make sure the HTLCs are all above ChannelDetails::next_outbound_minimum_msat
-	let total_expected_outbound_msat: u64 =
-		htlcs.iter().map(|htlc| htlc.expected_outbound_amount_msat).sum();
-	if total_fee_msat > total_expected_outbound_msat {
+	let total_expected_outbound: LightningAmount =
+		htlcs.iter().map(|htlc| htlc.expected_outbound_amount).sum();
+	if total_fee > total_expected_outbound {
 		debug_assert!(false, "Fee is larger than the total expected outbound amount.");
 		return Vec::new();
 	}
 
-	let mut fee_remaining_msat = total_fee_msat;
+	let mut fee_remaining = total_fee;
 	let mut per_htlc_forwards = vec![];
 	for (index, htlc) in htlcs.iter().enumerate() {
-		let proportional_fee_amt_msat = (total_fee_msat as u128
-			* htlc.expected_outbound_amount_msat as u128
-			/ total_expected_outbound_msat as u128) as u64;
+		let proportional_fee_amt = LightningAmount::from_msat(
+			(total_fee.to_msat() as u128 * htlc.expected_outbound_amount.to_msat() as u128
+				/ total_expected_outbound.to_msat() as u128) as u64,
+		);
 
-		let mut actual_fee_amt_msat = core::cmp::min(fee_remaining_msat, proportional_fee_amt_msat);
-		actual_fee_amt_msat =
-			core::cmp::min(actual_fee_amt_msat, htlc.expected_outbound_amount_msat);
-		fee_remaining_msat -= actual_fee_amt_msat;
+		let mut actual_fee_amt = core::cmp::min(fee_remaining, proportional_fee_amt);
+		actual_fee_amt = core::cmp::min(actual_fee_amt, htlc.expected_outbound_amount);
+		fee_remaining -= actual_fee_amt;
 
 		if index == htlcs.len() - 1 {
-			actual_fee_amt_msat += fee_remaining_msat;
+			actual_fee_amt += fee_remaining;
 		}
 
-		let amount_to_forward_msat =
-			htlc.expected_outbound_amount_msat.saturating_sub(actual_fee_amt_msat);
+		let amount_to_forward = htlc.expected_outbound_amount.saturating_sub(actual_fee_amt);
 
-		per_htlc_forwards.push((htlc.intercept_id, amount_to_forward_msat))
+		per_htlc_forwards.push((htlc.intercept_id, amount_to_forward))
 	}
 	per_htlc_forwards
 }
@@ -2288,15 +2276,16 @@ where
 	///
 	/// [`Event::HTLCIntercepted`]: lightning::events::Event::HTLCIntercepted
 	pub fn htlc_intercepted(
-		&self, intercept_scid: u64, intercept_id: InterceptId, expected_outbound_amount_msat: u64,
-		payment_hash: PaymentHash, inbound_amount_msat: u64,
+		&self, intercept_scid: u64, intercept_id: InterceptId,
+		expected_outbound_amount: LightningAmount, payment_hash: PaymentHash,
+		inbound_amount: LightningAmount,
 	) -> Result<(), APIError> {
 		let mut fut = pin!(self.inner.htlc_intercepted(
 			intercept_scid,
 			intercept_id,
-			expected_outbound_amount_msat,
+			expected_outbound_amount,
 			payment_hash,
-			inbound_amount_msat,
+			inbound_amount,
 		));
 
 		let mut waker = dummy_waker();
@@ -2337,9 +2326,9 @@ where
 	///
 	/// [`Event::PaymentForwarded`]: lightning::events::Event::PaymentForwarded
 	pub fn payment_forwarded(
-		&self, next_channel_id: ChannelId, skimmed_fee_msat: u64,
+		&self, next_channel_id: ChannelId, skimmed_fee: LightningAmount,
 	) -> Result<(), APIError> {
-		let mut fut = pin!(self.inner.payment_forwarded(next_channel_id, skimmed_fee_msat));
+		let mut fut = pin!(self.inner.payment_forwarded(next_channel_id, skimmed_fee));
 
 		let mut waker = dummy_waker();
 		let mut ctx = task::Context::from_waker(&mut waker);
@@ -2465,55 +2454,58 @@ mod tests {
 	use lightning::io::Cursor;
 	use lightning::util::ser::{Readable, Writeable};
 
-	const MAX_VALUE_MSAT: u64 = 21_000_000_0000_0000_000;
+	const MAX_VALUE: LightningAmount = LightningAmount::MAX_MONEY;
 
 	#[test]
 	fn rand_test_calculate_amount_to_forward() {
 		use std::collections::hash_map::RandomState;
 		use std::hash::{BuildHasher, Hasher};
 
-		let total_fee_msat = RandomState::new().build_hasher().finish() % MAX_VALUE_MSAT;
+		let total_fee = LightningAmount::from_msat(
+			RandomState::new().build_hasher().finish() % MAX_VALUE.to_msat(),
+		);
 		let htlc_count = (RandomState::new().build_hasher().finish() % 10) as u8;
 
 		let mut htlcs = Vec::new();
-		let mut total_received_msat = 0;
+		let mut total_received = LightningAmount::ZERO;
 		let mut htlc_values = Vec::new();
 		for i in 0..htlc_count {
-			let expected_outbound_amount_msat =
-				RandomState::new().build_hasher().finish() % MAX_VALUE_MSAT;
-			if total_received_msat + expected_outbound_amount_msat > MAX_VALUE_MSAT {
+			let expected_outbound_amount = LightningAmount::from_msat(
+				RandomState::new().build_hasher().finish() % MAX_VALUE.to_msat(),
+			);
+			if total_received + expected_outbound_amount > MAX_VALUE {
 				break;
 			}
-			total_received_msat += expected_outbound_amount_msat;
-			htlc_values.push(total_received_msat);
+			total_received += expected_outbound_amount;
+			htlc_values.push(total_received);
 			htlcs.push(InterceptedHTLC {
 				intercept_id: InterceptId([i; 32]),
-				expected_outbound_amount_msat,
+				expected_outbound_amount,
 				payment_hash: PaymentHash([i; 32]),
 			});
 		}
 
-		if total_fee_msat > total_received_msat {
+		if total_fee > total_received {
 			return;
 		}
 
-		let result = calculate_amount_to_forward_per_htlc(&htlcs, total_fee_msat);
+		let result = calculate_amount_to_forward_per_htlc(&htlcs, total_fee);
 
-		if total_received_msat < total_fee_msat {
+		if total_received < total_fee {
 			assert_eq!(result.len(), 0);
 		} else {
 			assert_eq!(result.len(), htlcs.len());
-			let result_sum = result.iter().map(|(_, f)| f).sum::<u64>();
-			assert_eq!(total_received_msat - result_sum, total_fee_msat);
-			let five_pct = result_sum as f32 * 0.05;
+			let result_sum = result.iter().map(|(_, f)| *f).sum::<LightningAmount>();
+			assert_eq!(total_received - result_sum, total_fee);
+			let five_pct = result_sum.to_msat() as f32 * 0.05;
 
 			for ((htlc, htlc_value), res) in htlcs.iter().zip(htlc_values).zip(result.iter()) {
 				assert_eq!(res.0, htlc.intercept_id);
 				assert!(res.1 <= htlc_value);
 
-				let fair_share =
-					(htlc_value as f32 / total_received_msat as f32) * result_sum as f32;
-				assert!(res.1 as f32 <= fair_share + five_pct);
+				let fair_share = (htlc_value.to_msat() as f32 / total_received.to_msat() as f32)
+					* result_sum.to_msat() as f32;
+				assert!(res.1.to_msat() as f32 <= fair_share + five_pct);
 			}
 		}
 	}
@@ -2523,42 +2515,42 @@ mod tests {
 		let htlcs = vec![
 			InterceptedHTLC {
 				intercept_id: InterceptId([0; 32]),
-				expected_outbound_amount_msat: 2,
+				expected_outbound_amount: LightningAmount::from_msat(2),
 				payment_hash: PaymentHash([0; 32]),
 			},
 			InterceptedHTLC {
 				intercept_id: InterceptId([1; 32]),
-				expected_outbound_amount_msat: 6,
+				expected_outbound_amount: LightningAmount::from_msat(6),
 				payment_hash: PaymentHash([0; 32]),
 			},
 			InterceptedHTLC {
 				intercept_id: InterceptId([2; 32]),
-				expected_outbound_amount_msat: 2,
+				expected_outbound_amount: LightningAmount::from_msat(2),
 				payment_hash: PaymentHash([0; 32]),
 			},
 		];
-		let result = calculate_amount_to_forward_per_htlc(&htlcs, 5);
+		let result = calculate_amount_to_forward_per_htlc(&htlcs, LightningAmount::from_msat(5));
 		assert_eq!(
 			result,
 			vec![
-				(htlcs[0].intercept_id, 1),
-				(htlcs[1].intercept_id, 3),
-				(htlcs[2].intercept_id, 1),
+				(htlcs[0].intercept_id, LightningAmount::from_msat(1)),
+				(htlcs[1].intercept_id, LightningAmount::from_msat(3)),
+				(htlcs[2].intercept_id, LightningAmount::from_msat(1)),
 			]
 		);
 	}
 
 	#[test]
 	fn test_jit_channel_state_mpp() {
-		let payment_size_msat = Some(500_000_000);
+		let payment_size = Some(LightningAmount::from_msat(500_000_000));
 		let opening_fee_params = LSPS2OpeningFeeParams {
-			min_fee_msat: 10_000_000,
+			min_fee: LightningAmount::from_msat(10_000_000),
 			proportional: 10_000,
 			valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 			min_lifetime: 4032,
 			max_client_to_self_delay: 2016,
-			min_payment_size_msat: 10_000_000,
-			max_payment_size_msat: 1_000_000_000,
+			min_payment_size: LightningAmount::from_msat(10_000_000),
+			max_payment_size: LightningAmount::from_msat(1_000_000_000),
 			promise: "ignore".to_string(),
 		};
 		let mut state = OutboundJITChannelState::new();
@@ -2567,10 +2559,10 @@ mod tests {
 			let action = state
 				.htlc_intercepted(
 					&opening_fee_params,
-					&payment_size_msat,
+					&payment_size,
 					InterceptedHTLC {
 						intercept_id: InterceptId([0; 32]),
-						expected_outbound_amount_msat: 200_000_000,
+						expected_outbound_amount: LightningAmount::from_msat(200_000_000),
 						payment_hash: PaymentHash([100; 32]),
 					},
 				)
@@ -2583,10 +2575,10 @@ mod tests {
 			let action = state
 				.htlc_intercepted(
 					&opening_fee_params,
-					&payment_size_msat,
+					&payment_size,
 					InterceptedHTLC {
 						intercept_id: InterceptId([1; 32]),
-						expected_outbound_amount_msat: 1_000_000,
+						expected_outbound_amount: LightningAmount::from_msat(1_000_000),
 						payment_hash: PaymentHash([101; 32]),
 					},
 				)
@@ -2600,10 +2592,10 @@ mod tests {
 			let action = state
 				.htlc_intercepted(
 					&opening_fee_params,
-					&payment_size_msat,
+					&payment_size,
 					InterceptedHTLC {
 						intercept_id: InterceptId([2; 32]),
-						expected_outbound_amount_msat: 300_000_000,
+						expected_outbound_amount: LightningAmount::from_msat(300_000_000),
 						payment_hash: PaymentHash([100; 32]),
 					},
 				)
@@ -2616,18 +2608,18 @@ mod tests {
 			let ForwardPaymentAction(channel_id, payment) =
 				state.channel_ready(ChannelId([200; 32])).unwrap();
 			assert_eq!(channel_id, ChannelId([200; 32]));
-			assert_eq!(payment.opening_fee_msat, 10_000_000);
+			assert_eq!(payment.opening_fee, LightningAmount::from_msat(10_000_000));
 			assert_eq!(
 				payment.htlcs,
 				vec![
 					InterceptedHTLC {
 						intercept_id: InterceptId([0; 32]),
-						expected_outbound_amount_msat: 200_000_000,
+						expected_outbound_amount: LightningAmount::from_msat(200_000_000),
 						payment_hash: PaymentHash([100; 32]),
 					},
 					InterceptedHTLC {
 						intercept_id: InterceptId([2; 32]),
-						expected_outbound_amount_msat: 300_000_000,
+						expected_outbound_amount: LightningAmount::from_msat(300_000_000),
 						payment_hash: PaymentHash([100; 32]),
 					},
 				]
@@ -2638,10 +2630,10 @@ mod tests {
 			let action = state
 				.htlc_intercepted(
 					&opening_fee_params,
-					&payment_size_msat,
+					&payment_size,
 					InterceptedHTLC {
 						intercept_id: InterceptId([3; 32]),
-						expected_outbound_amount_msat: 2_000_000,
+						expected_outbound_amount: LightningAmount::from_msat(2_000_000),
 						payment_hash: PaymentHash([102; 32]),
 					},
 				)
@@ -2661,10 +2653,10 @@ mod tests {
 			let action = state
 				.htlc_intercepted(
 					&opening_fee_params,
-					&payment_size_msat,
+					&payment_size,
 					InterceptedHTLC {
 						intercept_id: InterceptId([4; 32]),
-						expected_outbound_amount_msat: 500_000_000,
+						expected_outbound_amount: LightningAmount::from_msat(500_000_000),
 						payment_hash: PaymentHash([101; 32]),
 					},
 				)
@@ -2673,18 +2665,18 @@ mod tests {
 			match action {
 				Some(HTLCInterceptedAction::ForwardPayment(channel_id, payment)) => {
 					assert_eq!(channel_id, ChannelId([200; 32]));
-					assert_eq!(payment.opening_fee_msat, 10_000_000);
+					assert_eq!(payment.opening_fee, LightningAmount::from_msat(10_000_000));
 					assert_eq!(
 						payment.htlcs,
 						vec![
 							InterceptedHTLC {
 								intercept_id: InterceptId([1; 32]),
-								expected_outbound_amount_msat: 1_000_000,
+								expected_outbound_amount: LightningAmount::from_msat(1_000_000),
 								payment_hash: PaymentHash([101; 32]),
 							},
 							InterceptedHTLC {
 								intercept_id: InterceptId([4; 32]),
-								expected_outbound_amount_msat: 500_000_000,
+								expected_outbound_amount: LightningAmount::from_msat(500_000_000),
 								payment_hash: PaymentHash([101; 32]),
 							},
 						]
@@ -2695,7 +2687,7 @@ mod tests {
 		}
 		// Payment completes, queued payments get forwarded.
 		{
-			let action = state.payment_forwarded(100000000000).unwrap();
+			let action = state.payment_forwarded(LightningAmount::from_msat(100000000000)).unwrap();
 			assert!(matches!(state, OutboundJITChannelState::PaymentForwarded { .. }));
 			match action {
 				Some(ForwardHTLCsAction(channel_id, htlcs)) => {
@@ -2704,7 +2696,7 @@ mod tests {
 						htlcs,
 						vec![InterceptedHTLC {
 							intercept_id: InterceptId([3; 32]),
-							expected_outbound_amount_msat: 2_000_000,
+							expected_outbound_amount: LightningAmount::from_msat(2_000_000),
 							payment_hash: PaymentHash([102; 32]),
 						}]
 					);
@@ -2717,10 +2709,10 @@ mod tests {
 			let action = state
 				.htlc_intercepted(
 					&opening_fee_params,
-					&payment_size_msat,
+					&payment_size,
 					InterceptedHTLC {
 						intercept_id: InterceptId([5; 32]),
-						expected_outbound_amount_msat: 200_000_000,
+						expected_outbound_amount: LightningAmount::from_msat(200_000_000),
 						payment_hash: PaymentHash([103; 32]),
 					},
 				)
@@ -2734,15 +2726,15 @@ mod tests {
 
 	#[test]
 	fn test_jit_channel_state_no_mpp() {
-		let payment_size_msat = None;
+		let payment_size = None;
 		let opening_fee_params = LSPS2OpeningFeeParams {
-			min_fee_msat: 10_000_000,
+			min_fee: LightningAmount::from_msat(10_000_000),
 			proportional: 10_000,
 			valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 			min_lifetime: 4032,
 			max_client_to_self_delay: 2016,
-			min_payment_size_msat: 10_000_000,
-			max_payment_size_msat: 1_000_000_000,
+			min_payment_size: LightningAmount::from_msat(10_000_000),
+			max_payment_size: LightningAmount::from_msat(1_000_000_000),
 			promise: "ignore".to_string(),
 		};
 		let mut state = OutboundJITChannelState::new();
@@ -2751,10 +2743,10 @@ mod tests {
 			let action = state
 				.htlc_intercepted(
 					&opening_fee_params,
-					&payment_size_msat,
+					&payment_size,
 					InterceptedHTLC {
 						intercept_id: InterceptId([0; 32]),
-						expected_outbound_amount_msat: 500_000_000,
+						expected_outbound_amount: LightningAmount::from_msat(500_000_000),
 						payment_hash: PaymentHash([100; 32]),
 					},
 				)
@@ -2767,10 +2759,10 @@ mod tests {
 			let action = state
 				.htlc_intercepted(
 					&opening_fee_params,
-					&payment_size_msat,
+					&payment_size,
 					InterceptedHTLC {
 						intercept_id: InterceptId([1; 32]),
-						expected_outbound_amount_msat: 600_000_000,
+						expected_outbound_amount: LightningAmount::from_msat(600_000_000),
 						payment_hash: PaymentHash([101; 32]),
 					},
 				)
@@ -2783,12 +2775,12 @@ mod tests {
 			let ForwardPaymentAction(channel_id, payment) =
 				state.channel_ready(ChannelId([200; 32])).unwrap();
 			assert_eq!(channel_id, ChannelId([200; 32]));
-			assert_eq!(payment.opening_fee_msat, 10_000_000);
+			assert_eq!(payment.opening_fee, LightningAmount::from_msat(10_000_000));
 			assert_eq!(
 				payment.htlcs,
 				vec![InterceptedHTLC {
 					intercept_id: InterceptId([0; 32]),
-					expected_outbound_amount_msat: 500_000_000,
+					expected_outbound_amount: LightningAmount::from_msat(500_000_000),
 					payment_hash: PaymentHash([100; 32]),
 				},]
 			);
@@ -2798,10 +2790,10 @@ mod tests {
 			let action = state
 				.htlc_intercepted(
 					&opening_fee_params,
-					&payment_size_msat,
+					&payment_size,
 					InterceptedHTLC {
 						intercept_id: InterceptId([2; 32]),
-						expected_outbound_amount_msat: 500_000_000,
+						expected_outbound_amount: LightningAmount::from_msat(500_000_000),
 						payment_hash: PaymentHash([102; 32]),
 					},
 				)
@@ -2820,7 +2812,7 @@ mod tests {
 						payment.htlcs,
 						vec![InterceptedHTLC {
 							intercept_id: InterceptId([1; 32]),
-							expected_outbound_amount_msat: 600_000_000,
+							expected_outbound_amount: LightningAmount::from_msat(600_000_000),
 							payment_hash: PaymentHash([101; 32]),
 						},]
 					);
@@ -2830,7 +2822,7 @@ mod tests {
 		}
 		// Payment completes, queued payments get forwarded.
 		{
-			let action = state.payment_forwarded(10000000000).unwrap();
+			let action = state.payment_forwarded(LightningAmount::from_msat(10000000000)).unwrap();
 			assert!(matches!(state, OutboundJITChannelState::PaymentForwarded { .. }));
 			match action {
 				Some(ForwardHTLCsAction(channel_id, htlcs)) => {
@@ -2839,7 +2831,7 @@ mod tests {
 						htlcs,
 						vec![InterceptedHTLC {
 							intercept_id: InterceptId([2; 32]),
-							expected_outbound_amount_msat: 500_000_000,
+							expected_outbound_amount: LightningAmount::from_msat(500_000_000),
 							payment_hash: PaymentHash([102; 32]),
 						}]
 					);
@@ -2852,10 +2844,10 @@ mod tests {
 			let action = state
 				.htlc_intercepted(
 					&opening_fee_params,
-					&payment_size_msat,
+					&payment_size,
 					InterceptedHTLC {
 						intercept_id: InterceptId([3; 32]),
-						expected_outbound_amount_msat: 200_000_000,
+						expected_outbound_amount: LightningAmount::from_msat(200_000_000),
 						payment_hash: PaymentHash([103; 32]),
 					},
 				)
@@ -2869,27 +2861,27 @@ mod tests {
 
 	#[test]
 	fn replayed_intercepted_htlc_after_persist_is_idempotent() {
-		let payment_size_msat = Some(500_000_000);
+		let payment_size = Some(LightningAmount::from_msat(500_000_000));
 		let opening_fee_params = LSPS2OpeningFeeParams {
-			min_fee_msat: 10_000_000,
+			min_fee: LightningAmount::from_msat(10_000_000),
 			proportional: 10_000,
 			valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 			min_lifetime: 4032,
 			max_client_to_self_delay: 2016,
-			min_payment_size_msat: 10_000_000,
-			max_payment_size_msat: 1_000_000_000,
+			min_payment_size: LightningAmount::from_msat(10_000_000),
+			max_payment_size: LightningAmount::from_msat(1_000_000_000),
 			promise: "ignore".to_string(),
 		};
 		let intercept_scid = 42;
 		let user_channel_id = 43;
 		let htlc = InterceptedHTLC {
 			intercept_id: InterceptId([1; 32]),
-			expected_outbound_amount_msat: 500_000_000,
+			expected_outbound_amount: LightningAmount::from_msat(500_000_000),
 			payment_hash: PaymentHash([2; 32]),
 		};
 
 		let mut jit_channel =
-			OutboundJITChannel::new(payment_size_msat, opening_fee_params, user_channel_id, false);
+			OutboundJITChannel::new(payment_size, opening_fee_params, user_channel_id, false);
 		assert!(matches!(
 			jit_channel.htlc_intercepted(htlc).unwrap(),
 			Some(HTLCInterceptedAction::OpenChannel(_))
@@ -2916,13 +2908,13 @@ mod tests {
 	#[test]
 	fn removes_terminal_state_for_closed_channel() {
 		let opening_fee_params = LSPS2OpeningFeeParams {
-			min_fee_msat: 10_000_000,
+			min_fee: LightningAmount::from_msat(10_000_000),
 			proportional: 10_000,
 			valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 			min_lifetime: 4032,
 			max_client_to_self_delay: 2016,
-			min_payment_size_msat: 10_000_000,
-			max_payment_size_msat: 1_000_000_000,
+			min_payment_size: LightningAmount::from_msat(10_000_000),
+			max_payment_size: LightningAmount::from_msat(1_000_000_000),
 			promise: "ignore".to_string(),
 		};
 		let stale_intercept_scid = 42;
@@ -2981,22 +2973,22 @@ mod tests {
 
 	#[test]
 	fn broadcast_not_allowed_after_non_paying_fee_payment_claimed() {
-		let min_fee_msat: u64 = 12345;
+		let min_fee = LightningAmount::from_msat(12345);
 		let opening_fee_params = LSPS2OpeningFeeParams {
-			min_fee_msat,
+			min_fee,
 			proportional: 0,
 			valid_until: LSPSDateTime::from_str("2035-05-20T08:30:45Z").unwrap(),
 			min_lifetime: 144,
 			max_client_to_self_delay: 128,
-			min_payment_size_msat: 1,
-			max_payment_size_msat: 10_000_000_000,
+			min_payment_size: LightningAmount::from_msat(1),
+			max_payment_size: LightningAmount::from_msat(10_000_000_000),
 			promise: "ignore".to_string(),
 		};
 
-		let payment_size_msat = Some(1_000_000);
+		let payment_size = Some(LightningAmount::from_msat(1_000_000));
 		let user_channel_id = 4242u128;
 		let mut jit_channel = OutboundJITChannel::new(
-			payment_size_msat,
+			payment_size,
 			opening_fee_params.clone(),
 			user_channel_id,
 			true,
@@ -3006,12 +2998,12 @@ mod tests {
 		let htlcs_for_opening = [
 			InterceptedHTLC {
 				intercept_id: InterceptId([0; 32]),
-				expected_outbound_amount_msat: 400_000,
+				expected_outbound_amount: LightningAmount::from_msat(400_000),
 				payment_hash: opening_payment_hash,
 			},
 			InterceptedHTLC {
 				intercept_id: InterceptId([1; 32]),
-				expected_outbound_amount_msat: 600_000,
+				expected_outbound_amount: LightningAmount::from_msat(600_000),
 				payment_hash: opening_payment_hash,
 			},
 		];
@@ -3025,7 +3017,7 @@ mod tests {
 
 		let channel_id = ChannelId([7; 32]);
 		let ForwardPaymentAction(_, fee_payment) = jit_channel.channel_ready(channel_id).unwrap();
-		assert_eq!(fee_payment.opening_fee_msat, min_fee_msat);
+		assert_eq!(fee_payment.opening_fee, min_fee);
 
 		let followup = jit_channel.htlc_handling_failed().unwrap();
 		assert!(followup.is_none());
@@ -3046,7 +3038,7 @@ mod tests {
 		let second_payment_hash = PaymentHash([99; 32]);
 		let second_htlc = InterceptedHTLC {
 			intercept_id: InterceptId([2; 32]),
-			expected_outbound_amount_msat: min_fee_msat,
+			expected_outbound_amount: min_fee,
 			payment_hash: second_payment_hash,
 		};
 		let action2 = jit_channel.htlc_intercepted(second_htlc).unwrap();
@@ -3055,7 +3047,7 @@ mod tests {
 			other => panic!("Expected ForwardPayment for second HTLC, got {:?}", other),
 		};
 		assert_eq!(forwarded_channel_id, channel_id);
-		assert_eq!(fee_payment2.opening_fee_msat, min_fee_msat);
+		assert_eq!(fee_payment2.opening_fee, min_fee);
 
 		assert!(
 			!jit_channel.should_broadcast_funding_transaction(),
@@ -3063,14 +3055,14 @@ mod tests {
 		);
 
 		// Forward a payment that is not enough to cover the fees
-		let _ = jit_channel.payment_forwarded(min_fee_msat - 1).unwrap();
+		let _ = jit_channel.payment_forwarded(min_fee - LightningAmount::ONE_MSAT).unwrap();
 
 		assert!(
 			!jit_channel.should_broadcast_funding_transaction(),
 			"Should not broadcast before all the fees are collected"
 		);
 
-		let _ = jit_channel.payment_forwarded(min_fee_msat).unwrap();
+		let _ = jit_channel.payment_forwarded(min_fee).unwrap();
 
 		let broadcast_allowed = jit_channel.should_broadcast_funding_transaction();
 

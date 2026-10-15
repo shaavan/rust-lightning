@@ -47,7 +47,7 @@ fn build_lsps1_configs(
 		advertise_service: true,
 	};
 
-	let lsps1_client_config = LSPS1ClientConfig { max_channel_fees_msat: None };
+	let lsps1_client_config = LSPS1ClientConfig { max_channel_fees: None };
 	let client_config = LiquidityClientConfig {
 		lsps1_client_config: Some(lsps1_client_config),
 		lsps2_client_config: None,
@@ -438,7 +438,7 @@ fn lsps1_service_handler_persistence_across_restarts() {
 		.unwrap();
 
 		// Create a fresh client to query the restarted service
-		let lsps1_client_config = LSPS1ClientConfig { max_channel_fees_msat: None };
+		let lsps1_client_config = LSPS1ClientConfig { max_channel_fees: None };
 		let client_config = LiquidityClientConfig {
 			lsps1_client_config: Some(lsps1_client_config),
 			lsps2_client_config: None,
@@ -1090,7 +1090,7 @@ fn lsps1_expired_orders_are_pruned_and_not_persisted() {
 		)
 		.unwrap();
 
-		let lsps1_client_config = LSPS1ClientConfig { max_channel_fees_msat: None };
+		let lsps1_client_config = LSPS1ClientConfig { max_channel_fees: None };
 		let client_config = LiquidityClientConfig {
 			lsps1_client_config: Some(lsps1_client_config),
 			lsps2_client_config: None,

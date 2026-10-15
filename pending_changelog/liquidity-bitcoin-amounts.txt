@@ -5,6 +5,12 @@
    JSON messages retain the spec-defined `_sat` names and decimal strings.
    Persisted TLV encodings remain compatible.
 
+ * Millisatoshi-denominated fields and APIs in `lightning-liquidity` now use
+   `lightning_types::amount::LightningAmount`, and their Rust names omit
+   the `_msat` suffix. JSON messages retain the spec-defined `_msat` names
+   and decimal strings. Persisted TLV encodings and opening-fee promises
+   remain compatible.
+
 # Bug Fixes
 
  * LSPS1 clients and services reject incoming amounts and combined channel

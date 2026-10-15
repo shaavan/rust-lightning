@@ -26,6 +26,8 @@ use lightning::sign::EntropySource;
 use lightning::util::errors::APIError;
 use lightning::util::logger::Level;
 
+use lightning_types::amount::LightningAmount;
+
 use bitcoin::secp256k1::PublicKey;
 
 use crate::lsps2::msgs::{
@@ -38,12 +40,12 @@ use crate::lsps2::msgs::{
 pub struct LSPS2ClientConfig {}
 
 struct InboundJITChannel {
-	payment_size_msat: Option<u64>,
+	payment_size: Option<LightningAmount>,
 }
 
 impl InboundJITChannel {
-	fn new(payment_size_msat: Option<u64>) -> Self {
-		Self { payment_size_msat }
+	fn new(payment_size: Option<LightningAmount>) -> Self {
+		Self { payment_size }
 	}
 }
 
@@ -140,21 +142,21 @@ impl<ES: EntropySource, K: KVStore + Clone> LSPS2ClientHandler<ES, K> {
 	///
 	/// The user will receive the LSP's response via an [`InvoiceParametersReady`] event.
 	///
-	/// If `payment_size_msat` is [`Option::Some`] then the invoice will be for a fixed amount
+	/// If `payment_size` is [`Option::Some`] then the invoice will be for a fixed amount
 	/// and MPP can be used to pay it.
 	///
-	/// If `payment_size_msat` is [`Option::None`] then the invoice can be for an arbitrary amount
+	/// If `payment_size` is [`Option::None`] then the invoice can be for an arbitrary amount
 	/// but MPP can no longer be used to pay it.
 	///
 	/// The client agrees to paying an opening fee equal to
-	/// `max(min_fee_msat, proportional * (payment_size_msat / 1_000_000))`.
+	/// `max(min_fee, proportional * (payment_size / 1_000_000))`.
 	///
 	/// Returns the used [`LSPSRequestId`] that was used for the buy request.
 	///
 	/// [`OpeningParametersReady`]: crate::lsps2::event::LSPS2ClientEvent::OpeningParametersReady
 	/// [`InvoiceParametersReady`]: crate::lsps2::event::LSPS2ClientEvent::InvoiceParametersReady
 	pub fn select_opening_params(
-		&self, counterparty_node_id: PublicKey, payment_size_msat: Option<u64>,
+		&self, counterparty_node_id: PublicKey, payment_size: Option<LightningAmount>,
 		opening_fee_params: LSPS2OpeningFeeParams,
 	) -> Result<LSPSRequestId, APIError> {
 		let mut message_queue_notifier = self.pending_messages.notifier();
@@ -168,7 +170,7 @@ impl<ES: EntropySource, K: KVStore + Clone> LSPS2ClientHandler<ES, K> {
 				.or_insert(Mutex::new(PeerState::new()));
 			let mut peer_state_lock = inner_state_lock.lock().unwrap();
 
-			let jit_channel = InboundJITChannel::new(payment_size_msat);
+			let jit_channel = InboundJITChannel::new(payment_size);
 			if peer_state_lock
 				.pending_buy_requests
 				.insert(request_id.clone(), jit_channel)
@@ -181,7 +183,7 @@ impl<ES: EntropySource, K: KVStore + Clone> LSPS2ClientHandler<ES, K> {
 			}
 		}
 
-		let request = LSPS2Request::Buy(LSPS2BuyRequest { opening_fee_params, payment_size_msat });
+		let request = LSPS2Request::Buy(LSPS2BuyRequest { opening_fee_params, payment_size });
 		let msg = LSPS2Message::Request(request_id.clone(), request).into();
 		message_queue_notifier.enqueue(&counterparty_node_id, msg);
 
@@ -297,7 +299,7 @@ impl<ES: EntropySource, K: KVStore + Clone> LSPS2ClientHandler<ES, K> {
 						counterparty_node_id: *counterparty_node_id,
 						intercept_scid,
 						cltv_expiry_delta: result.lsp_cltv_expiry_delta,
-						payment_size_msat: jit_channel.payment_size_msat,
+						payment_size: jit_channel.payment_size,
 					});
 				} else {
 					return Err(LightningError {
