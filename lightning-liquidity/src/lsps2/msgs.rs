@@ -124,6 +124,14 @@ pub struct LSPS2OpeningFeeParams {
 	pub promise: String,
 }
 
+impl LSPS2OpeningFeeParams {
+	pub(crate) fn amounts_within_max_money(&self) -> bool {
+		[self.min_fee, self.min_payment_size, self.max_payment_size]
+			.iter()
+			.all(|amount| *amount <= LightningAmount::MAX_MONEY)
+	}
+}
+
 impl_ser_tlv_based!(LSPS2OpeningFeeParams, {
 	(0, min_fee, required),
 	(2, proportional, required),

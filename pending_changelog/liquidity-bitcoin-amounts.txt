@@ -16,3 +16,7 @@
  * LSPS1 clients and services reject incoming amounts and combined channel
    balances above Bitcoin's maximum supply before accepting orders or
    forwarding successful responses to callers.
+
+ * LSPS2 clients and services reject opening fee parameters and payment
+   sizes above Bitcoin's maximum supply before accepting requests or
+   forwarding successful responses to callers.

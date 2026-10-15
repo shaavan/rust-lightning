@@ -1600,6 +1600,34 @@ where
 		&self, request_id: LSPSRequestId, counterparty_node_id: &PublicKey, params: LSPS2BuyRequest,
 	) -> Result<(), LightningError> {
 		let mut message_queue_notifier = self.pending_messages.notifier();
+		let amount_error =
+			if params.payment_size.is_some_and(|amount| amount > LightningAmount::MAX_MONEY) {
+				Some((
+					LSPS2_BUY_REQUEST_PAYMENT_SIZE_TOO_LARGE_ERROR_CODE,
+					"Payment size exceeds MAX_MONEY",
+				))
+			} else if !params.opening_fee_params.amounts_within_max_money() {
+				Some((
+					LSPS2_BUY_REQUEST_INVALID_OPENING_FEE_PARAMS_ERROR_CODE,
+					"Opening fee parameters exceed MAX_MONEY",
+				))
+			} else {
+				None
+			};
+		if let Some((code, message)) = amount_error {
+			let response = LSPS2Response::BuyError(LSPSResponseError {
+				code,
+				message: message.to_string(),
+				data: None,
+			});
+			let msg = LSPS2Message::Response(request_id, response).into();
+			message_queue_notifier.enqueue(counterparty_node_id, msg);
+			return Err(LightningError {
+				err: message.to_string(),
+				action: ErrorAction::IgnoreAndLog(Level::Info),
+			});
+		}
+
 		let event_queue_notifier = self.pending_events.notifier();
 		if let Some(payment_size) = params.payment_size {
 			if payment_size < params.opening_fee_params.min_payment_size {

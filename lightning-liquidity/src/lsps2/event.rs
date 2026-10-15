@@ -69,7 +69,7 @@ pub enum LSPS2ClientEvent {
 		payment_size: Option<LightningAmount>,
 	},
 	/// A request previously issued via [`LSPS2ClientHandler::request_opening_params`]
-	/// failed as the LSP returned an error response.
+	/// failed as the LSP returned an error response or invalid amounts.
 	///
 	/// **Note: ** This event will *not* be persisted across restarts.
 	///
@@ -84,7 +84,7 @@ pub enum LSPS2ClientEvent {
 		request_id: LSPSRequestId,
 		/// The node id of the LSP.
 		counterparty_node_id: PublicKey,
-		/// The error that was returned.
+		/// The error returned by the LSP or generated while validating its response.
 		error: LSPSResponseError,
 	},
 	/// A request previously issued via [`LSPS2ClientHandler::select_opening_params`]

@@ -15,7 +15,9 @@ use lightning::util::persist::KVStore;
 use core::default::Default;
 
 use crate::events::EventQueue;
-use crate::lsps0::ser::{LSPSProtocolMessageHandler, LSPSRequestId, LSPSResponseError};
+use crate::lsps0::ser::{
+	LSPSProtocolMessageHandler, LSPSRequestId, LSPSResponseError, JSONRPC_INTERNAL_ERROR_ERROR_CODE,
+};
 use crate::lsps2::event::LSPS2ClientEvent;
 use crate::message_queue::MessageQueue;
 use crate::prelude::{new_hash_map, new_hash_set, HashMap, HashSet};
@@ -194,6 +196,18 @@ impl<ES: EntropySource, K: KVStore + Clone> LSPS2ClientHandler<ES, K> {
 		&self, request_id: LSPSRequestId, counterparty_node_id: &PublicKey,
 		result: LSPS2GetInfoResponse,
 	) -> Result<(), LightningError> {
+		if result.opening_fee_params_menu.iter().any(|params| !params.amounts_within_max_money()) {
+			return self.handle_get_info_error(
+				request_id,
+				counterparty_node_id,
+				LSPSResponseError {
+					code: JSONRPC_INTERNAL_ERROR_ERROR_CODE,
+					message: "LSP returned amounts exceeding MAX_MONEY".to_string(),
+					data: None,
+				},
+			);
+		}
+
 		let event_queue_notifier = self.pending_events.notifier();
 
 		let outer_state_lock = self.per_peer_state.read().unwrap();
