@@ -32,6 +32,7 @@ pub mod gossip_discovery;
 pub mod indexedmap;
 pub mod invoice_deser;
 pub mod invoice_request_deser;
+pub mod lightning_amount;
 pub mod lsps_message;
 pub mod offer_deser;
 pub mod onion_hop_data;

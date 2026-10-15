@@ -44,6 +44,7 @@ GEN_FAKE_HASHES_TEST onion_hop_data
 GEN_FAKE_HASHES_TEST base32
 GEN_FAKE_HASHES_TEST fromstr_to_netaddress
 GEN_FAKE_HASHES_TEST feature_flags
+GEN_FAKE_HASHES_TEST lightning_amount
 GEN_FAKE_HASHES_TEST lsps_message
 GEN_FAKE_HASHES_TEST fs_store
 GEN_FAKE_HASHES_TEST gossip_discovery
