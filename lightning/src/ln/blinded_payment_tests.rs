@@ -16,6 +16,7 @@ use crate::blinded_path::utils::is_padded;
 use crate::blinded_path::{self, BlindedHop};
 use crate::chain::channelmonitor::HTLC_FAIL_BACK_BUFFER;
 use crate::events::{Event, HTLCHandlingFailureType, PaymentFailureReason};
+use crate::ln::channel_state::ChannelDetails;
 use crate::ln::channelmanager::{self, HTLCFailureMsg, PaymentId, MPP_TIMEOUT_TICKS};
 use crate::ln::functional_test_utils::*;
 use crate::ln::inbound_payment::ExpandedKey;
@@ -31,8 +32,8 @@ use crate::ln::types::ChannelId;
 use crate::offers::invoice::UnsignedBolt12Invoice;
 use crate::prelude::*;
 use crate::routing::router::{
-	BlindedTail, Path, Payee, PaymentParameters, Route, RouteHop, RouteParameters, TrampolineHop,
-	DEFAULT_PAYMENT_DUMMY_HOPS,
+	BlindedTail, Path, Payee, PaymentParameters, Route, RouteHop, RouteParameters, Router,
+	TrampolineHop, DEFAULT_PAYMENT_DUMMY_HOPS,
 };
 use crate::sign::{NodeSigner, PeerStorageKey, ReceiveAuthKey, Recipient};
 use crate::types::features::{BlindedHopFeatures, ChannelFeatures, NodeFeatures};
@@ -421,6 +422,111 @@ fn router_derives_dummy_hop_constraints_from_downstream_hops() {
 		downstream_constraints.max_cltv_expiry + forward_relay.cltv_expiry_delta as u32
 	);
 	assert_ne!(forward_constraints, placeholder_constraints);
+}
+
+/// Keeps real forwarding requirements constant while varying invoice data and channel aliases.
+/// The resulting payinfo must remain stable without reusing the path's encryption randomness.
+fn check_stable_dummy_payinfo(
+	recipient: &Node, introduction: &Node, first_hops: Vec<ChannelDetails>, real_hops: usize,
+) {
+	let secp_ctx = Secp256k1::new();
+	let introduction_id = introduction.node.get_our_node_id();
+	let receive_key = recipient.keys_manager.get_receive_auth_key();
+	let create_path = |sample: u8, channels: Vec<ChannelDetails>| {
+		let tlvs = ReceiveTlvs {
+			payment_secret: PaymentSecret([sample; 32]),
+			payment_constraints: PaymentConstraints {
+				max_cltv_expiry: 100_000 + sample as u32,
+				htlc_minimum_msat: 1,
+			},
+			payment_context: PaymentContext::Bolt12Refund(Bolt12RefundContext {
+				payment_metadata: None,
+				invoice_request: None,
+			}),
+		};
+		let mut paths = recipient
+			.router
+			.create_blinded_payment_paths(
+				recipient.node.get_our_node_id(),
+				receive_key,
+				channels,
+				tlvs,
+				Some(10_000),
+				&secp_ctx,
+			)
+			.unwrap();
+		assert_eq!(paths.len(), 1);
+		paths.pop().unwrap()
+	};
+	// Inspect this path using the real aliases, which the introduction node can resolve.
+	let expected = create_path(0, first_hops.clone());
+	assert_eq!(
+		expected.introduction_node(),
+		&blinded_path::IntroductionNode::NodeId(introduction_id)
+	);
+	assert_eq!(expected.blinded_hops().len(), real_hops + DEFAULT_PAYMENT_DUMMY_HOPS + 1);
+
+	// Compare decrypted dummy policies with the intended introduction node explicitly, so a
+	// stable policy derived from the wrong identity also fails the test.
+	let (dummies, _) = DummyTlvs::new_dummy_tail_from_receive_constraints(
+		DEFAULT_PAYMENT_DUMMY_HOPS,
+		PaymentConstraints { max_cltv_expiry: 100_000, htlc_minimum_msat: 1 },
+		receive_key,
+		introduction_id,
+	)
+	.unwrap();
+	let mut decrypted = expected.clone();
+	if real_hops != 0 {
+		decrypted
+			.advance_path_by_one(introduction.keys_manager, &introduction.node, &secp_ctx)
+			.unwrap();
+	}
+	for dummy in dummies {
+		match decrypted.decrypt_intro_payload(recipient.keys_manager).unwrap().0 {
+			BlindedPaymentTlvs::Dummy(actual) => {
+				assert_eq!(actual.payment_relay, dummy.payment_relay)
+			},
+			_ => panic!("Expected dummy hop"),
+		}
+		decrypted.advance_path_by_one(recipient.keys_manager, &recipient.node, &secp_ctx).unwrap();
+	}
+	for sample in 1..32 {
+		// These paths are only compared, so their aliases need not resolve to real channels.
+		// Changing the aliases checks that policies depend on the introduction node instead.
+		let mut channels = first_hops.clone();
+		for channel in &mut channels {
+			channel.inbound_scid_alias = Some(1_000_000 + sample as u64);
+		}
+		let path = create_path(sample, channels);
+		// Fresh invoice secrets, expiry constraints, and aliases must not yield new policy samples.
+		assert_eq!(path.payinfo, expected.payinfo);
+		assert_eq!(path.introduction_node(), expected.introduction_node());
+		assert_eq!(path.blinded_hops().len(), expected.blinded_hops().len());
+		assert_ne!(path.blinding_point(), expected.blinding_point());
+		assert_ne!(path.blinded_hops(), expected.blinded_hops());
+	}
+}
+
+/// Private recipients use the forwarding peer's identity to keep dummy policies stable.
+#[test]
+fn forwarding_introduction_keeps_dummy_payinfo_stable() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	create_unannounced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 0);
+	check_stable_dummy_payinfo(&nodes[1], &nodes[0], nodes[1].node.list_usable_channels(), 1);
+}
+
+/// An announced recipient introduces its own path when no forwarding channels are eligible.
+#[test]
+fn recipient_introduction_keeps_dummy_payinfo_stable() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	create_announced_chan_between_nodes(&nodes, 0, 1);
+	check_stable_dummy_payinfo(&nodes[1], &nodes[1], Vec::new(), 0);
 }
 
 #[test]
