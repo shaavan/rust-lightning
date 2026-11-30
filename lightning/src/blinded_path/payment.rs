@@ -1328,11 +1328,101 @@ mod tests {
 		PaymentForwardNode, PaymentRelay, ReceiveTlvs,
 	};
 	use crate::ln::functional_test_utils::TEST_FINAL_CLTV;
+	use crate::sign::ReceiveAuthKey;
 	use crate::types::features::BlindedHopFeatures;
 	use crate::types::payment::PaymentSecret;
-	use bitcoin::secp256k1::PublicKey;
+	use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 
 	use super::{bucket_fee_base_msat, bucket_fee_proportional_millionths};
+
+	/// Checks the policy derivation and the reversal from receiving-hop order into path order.
+	#[test]
+	fn derived_dummy_policies_and_constraints() {
+		let secp_ctx = Secp256k1::new();
+		let mut secret = [0; 32];
+		secret[31] = 1;
+		let introduction =
+			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&secret).unwrap());
+		let constraints = PaymentConstraints { max_cltv_expiry: 1_000, htlc_minimum_msat: 1 };
+		let (dummies, upstream) = DummyTlvs::new_dummy_tail_from_receive_constraints(
+			3,
+			constraints,
+			ReceiveAuthKey([42; 32]),
+			introduction,
+		)
+		.unwrap();
+		let policies: Vec<_> = dummies
+			.iter()
+			.map(|dummy| {
+				let relay = dummy.payment_relay;
+				(relay.cltv_expiry_delta, relay.fee_proportional_millionths, relay.fee_base_msat)
+			})
+			.collect();
+		// These known outputs bind the secret, introduction node, and hop position to the policy.
+		assert_eq!(policies, vec![(80, 10, 0), (144, 1, 1_000), (80, 0, 0)]);
+		let mut downstream = constraints;
+		for dummy in dummies.iter().rev() {
+			downstream.max_cltv_expiry += dummy.payment_relay.cltv_expiry_delta as u32;
+			assert_eq!(dummy.payment_constraints, downstream);
+		}
+		assert_eq!(upstream, downstream);
+		assert_eq!(upstream.max_cltv_expiry, 1_304);
+
+		// No dummy hops leave the receiving constraints unchanged, even at the expiry limit.
+		let exhausted = PaymentConstraints { max_cltv_expiry: u32::MAX, htlc_minimum_msat: 1 };
+		let (empty, unchanged) = DummyTlvs::new_dummy_tail_from_receive_constraints(
+			0,
+			exhausted,
+			ReceiveAuthKey([42; 32]),
+			introduction,
+		)
+		.unwrap();
+		assert!(empty.is_empty());
+		assert_eq!(unchanged, exhausted);
+		// Every selected policy has a positive CLTV delta, so adding one hop must overflow.
+		assert!(DummyTlvs::new_dummy_tail_from_receive_constraints(
+			1,
+			exhausted,
+			ReceiveAuthKey([42; 32]),
+			introduction,
+		)
+		.is_err());
+	}
+
+	/// Receiving constraints may vary per invoice without changing policies. Different node
+	/// secrets or introduction nodes must not share one universal dummy policy sequence.
+	#[test]
+	fn dummy_policies_are_stable_per_introduction_node() {
+		let secp_ctx = Secp256k1::new();
+		let introduction =
+			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[1; 32]).unwrap());
+		let other_introduction =
+			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[2; 32]).unwrap());
+		let constraints = PaymentConstraints { max_cltv_expiry: 1_000, htlc_minimum_msat: 1 };
+		let policies = |key, introduction, constraints| {
+			let (dummies, _) = DummyTlvs::new_dummy_tail_from_receive_constraints(
+				8,
+				constraints,
+				ReceiveAuthKey(key),
+				introduction,
+			)
+			.unwrap();
+			dummies.iter().map(|dummy| dummy.payment_relay).collect::<Vec<_>>()
+		};
+		let expected = policies([42; 32], introduction, constraints);
+		assert_eq!(expected, policies([42; 32], introduction, constraints));
+		assert_eq!(
+			expected,
+			policies(
+				[42; 32],
+				introduction,
+				PaymentConstraints { max_cltv_expiry: 2_000, htlc_minimum_msat: 1_000 }
+			)
+		);
+		// Individual policies may coincide because candidate sets are small; compare entire tails.
+		assert_ne!(expected, policies([43; 32], introduction, constraints));
+		assert_ne!(expected, policies([42; 32], other_introduction, constraints));
+	}
 
 	#[test]
 	fn buckets_forwarding_fees() {
