@@ -49,7 +49,7 @@ use bitcoin::secp256k1::{PublicKey, Secp256k1};
 use core::time::Duration;
 use crate::blinded_path::IntroductionNode;
 use crate::blinded_path::message::BlindedMessagePath;
-use crate::blinded_path::payment::{Bolt12OfferContext, Bolt12RefundContext, DummyTlvs, PaymentContext};
+use crate::blinded_path::payment::{Bolt12OfferContext, Bolt12RefundContext, PaymentContext};
 use crate::blinded_path::message::{MessageContext, OffersContext};
 use crate::events::{ClosureReason, Event, HTLCHandlingFailureType, PaidBolt12Invoice, PaymentFailureReason, PaymentPurpose};
 use crate::ln::channelmanager::{PaymentId, RecentPaymentDetails, self};
@@ -160,7 +160,7 @@ fn check_dummy_hopped_path_length<'a, 'b, 'c>(
 
 fn route_bolt12_payment<'a, 'b, 'c>(
 	node: &Node<'a, 'b, 'c>, path: &[&Node<'a, 'b, 'c>], invoice: &Bolt12Invoice
-) {
+) -> BlindedPaymentExpectations {
 	// Monitor added when handling the invoice onion message.
 	check_added_monitors(node, 1);
 
@@ -172,15 +172,17 @@ fn route_bolt12_payment<'a, 'b, 'c>(
 	// invoice contains the payment_hash but it was encrypted inside an onion message.
 	let amount_msats = invoice.amount_msats();
 	let payment_hash = invoice.payment_hash();
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(path, &ev);
 	let args = PassAlongPathArgs::new(node, path, amount_msats, payment_hash, ev)
 		.without_clearing_recipient_events()
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	do_pass_along_path(args);
+	blinded_payment
 }
 
 fn claim_bolt12_payment<'a, 'b, 'c>(
 	node: &Node<'a, 'b, 'c>, path: &[&Node<'a, 'b, 'c>], expected_payment_context: PaymentContext, invoice: &Bolt12Invoice,
-	expected_extra_fees_msat: Option<u64>,
+	blinded_payment: BlindedPaymentExpectations,
 ) {
 	let recipient = path.last().expect("Empty path?");
 	let payment_purpose = match get_event!(recipient, Event::PaymentClaimable) {
@@ -202,16 +204,15 @@ fn claim_bolt12_payment<'a, 'b, 'c>(
 	assert_eq!(context, expected_payment_context);
 
 	let expected_paths = [path];
-	let mut args = ClaimAlongRouteArgs::new(
+	let args = ClaimAlongRouteArgs::new(
 		node,
 		&expected_paths,
 		payment_preimage,
 	)
-	.with_expected_payment_context(expected_payment_context);
-
-	if let Some(extra) = expected_extra_fees_msat {
-		args = args.with_expected_extra_total_fees_msat(extra);
-	}
+	.with_expected_payment_context(expected_payment_context)
+	.with_expected_extra_total_fees_msat(
+		blinded_payment.recipient_excess_msat(invoice.amount_msats()),
+	);
 
 	let (inv, _) = claim_payment_along_route(args);
 	assert_eq!(inv, Some(PaidBolt12Invoice::Bolt12Invoice(invoice.clone())));
@@ -614,13 +615,13 @@ fn creates_and_pays_for_offer_using_two_hop_blinded_path() {
 		check_dummy_hopped_path_length(&reply_path, david, charlie_id, DUMMY_HOPS_PATH_LENGTH)
 	);
 
-	route_bolt12_payment(david, &[charlie, bob, alice], &invoice);
+	let blinded_payment = route_bolt12_payment(david, &[charlie, bob, alice], &invoice);
 	expect_recent_payment!(david, RecentPaymentDetails::Pending, payment_id);
 
 	// Recipient events do not split out dummy-hop fees, so include the sender-paid dummy-hop fee
 	// when checking the final payment fee.
 	claim_bolt12_payment(
-		david, &[charlie, bob, alice], payment_context, &invoice, Some(50),
+		david, &[charlie, bob, alice], payment_context, &invoice, blinded_payment,
 	);
 	expect_recent_payment!(david, RecentPaymentDetails::Fulfilled, payment_id);
 }
@@ -718,13 +719,13 @@ fn creates_and_pays_for_refund_using_two_hop_blinded_path() {
 	}
 	assert!(check_dummy_hopped_path_length(&reply_path, alice, bob_id, DUMMY_HOPS_PATH_LENGTH));
 
-	route_bolt12_payment(david, &[charlie, bob, alice], &invoice);
+	let blinded_payment = route_bolt12_payment(david, &[charlie, bob, alice], &invoice);
 	expect_recent_payment!(david, RecentPaymentDetails::Pending, payment_id);
 
 	// Recipient events do not split out dummy-hop fees, so include the sender-paid dummy-hop fee
 	// when checking the final payment fee.
 	claim_bolt12_payment(
-		david, &[charlie, bob, alice], payment_context, &invoice, Some(50),
+		david, &[charlie, bob, alice], payment_context, &invoice, blinded_payment,
 	);
 	expect_recent_payment!(david, RecentPaymentDetails::Fulfilled, payment_id);
 }
@@ -790,11 +791,11 @@ fn creates_and_pays_for_offer_using_one_hop_blinded_path() {
 	}
 	assert!(check_dummy_hopped_path_length(&reply_path, bob, alice_id, DUMMY_HOPS_PATH_LENGTH));
 
-	route_bolt12_payment(bob, &[alice], &invoice);
+	let blinded_payment = route_bolt12_payment(bob, &[alice], &invoice);
 	expect_recent_payment!(bob, RecentPaymentDetails::Pending, payment_id);
 
 	// Include the sender-paid dummy-hop fee when checking the final payment fee.
-	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, Some(50));
+	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, blinded_payment);
 	expect_recent_payment!(bob, RecentPaymentDetails::Fulfilled, payment_id);
 }
 
@@ -858,13 +859,13 @@ fn router_modifies_payment_metadata_in_blinded_path() {
 		payment_metadata: Some(expected_metadata),
 	});
 
-	route_bolt12_payment(bob, &[alice], &invoice);
+	let blinded_payment = route_bolt12_payment(bob, &[alice], &invoice);
 	expect_recent_payment!(bob, RecentPaymentDetails::Pending, payment_id);
 
 	// Verifies that Alice's `Event::PaymentClaimable` carries the `payment_metadata` injected by
 	// the router (via the `expected_payment_context` equality check inside this helper).
 	// Include the sender-paid dummy-hop fee when checking the final payment fee.
-	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, Some(50));
+	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, blinded_payment);
 	expect_recent_payment!(bob, RecentPaymentDetails::Fulfilled, payment_id);
 }
 
@@ -942,13 +943,13 @@ fn pays_for_offer_with_payment_metadata_in_invoice_request_context() {
 		payment_metadata: Some(expected_metadata),
 	});
 
-	route_bolt12_payment(bob, &[alice], &invoice);
+	let blinded_payment = route_bolt12_payment(bob, &[alice], &invoice);
 	expect_recent_payment!(bob, RecentPaymentDetails::Pending, payment_id);
 
 	// The claim helper asserts the surfaced `PaymentContext` matches `payment_context` above,
 	// including the embedded `payment_metadata`.
 	// Include the sender-paid dummy-hop fee when checking the final payment fee.
-	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, Some(50));
+	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, blinded_payment);
 	expect_recent_payment!(bob, RecentPaymentDetails::Fulfilled, payment_id);
 }
 
@@ -1001,11 +1002,11 @@ fn creates_and_pays_for_refund_using_one_hop_blinded_path() {
 	}
 	assert!(check_dummy_hopped_path_length(&reply_path, bob, alice_id, DUMMY_HOPS_PATH_LENGTH));
 
-	route_bolt12_payment(bob, &[alice], &invoice);
+	let blinded_payment = route_bolt12_payment(bob, &[alice], &invoice);
 	expect_recent_payment!(bob, RecentPaymentDetails::Pending, payment_id);
 
 	// Include the sender-paid dummy-hop fee when checking the final payment fee.
-	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, Some(50));
+	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, blinded_payment);
 	expect_recent_payment!(bob, RecentPaymentDetails::Fulfilled, payment_id);
 }
 
@@ -1118,11 +1119,11 @@ fn pays_for_offer_without_blinded_paths() {
 	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
 
 	let (invoice, _) = extract_invoice(bob, &onion_message);
-	route_bolt12_payment(bob, &[alice], &invoice);
+	let blinded_payment = route_bolt12_payment(bob, &[alice], &invoice);
 	expect_recent_payment!(bob, RecentPaymentDetails::Pending, payment_id);
 
 	// Include the sender-paid dummy-hop fee when checking the final payment fee.
-	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, Some(50));
+	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, blinded_payment);
 	expect_recent_payment!(bob, RecentPaymentDetails::Fulfilled, payment_id);
 }
 
@@ -1162,11 +1163,11 @@ fn pays_for_refund_without_blinded_paths() {
 	let (invoice, _) = extract_invoice(bob, &onion_message);
 	assert_eq!(invoice, expected_invoice);
 
-	route_bolt12_payment(bob, &[alice], &invoice);
+	let blinded_payment = route_bolt12_payment(bob, &[alice], &invoice);
 	expect_recent_payment!(bob, RecentPaymentDetails::Pending, payment_id);
 
 	// Include the sender-paid dummy-hop fee when checking the final payment fee.
-	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, Some(50));
+	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, blinded_payment);
 	expect_recent_payment!(bob, RecentPaymentDetails::Fulfilled, payment_id);
 }
 
@@ -1403,10 +1404,10 @@ fn creates_and_pays_for_offer_with_retry() {
 	for path in invoice.payment_paths() {
 		assert_eq!(path.introduction_node(), &IntroductionNode::NodeId(alice_id));
 	}
-	route_bolt12_payment(bob, &[alice], &invoice);
+	let blinded_payment = route_bolt12_payment(bob, &[alice], &invoice);
 	expect_recent_payment!(bob, RecentPaymentDetails::Pending, payment_id);
 	// Include the sender-paid dummy-hop fee when checking the final payment fee.
-	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, Some(50));
+	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, blinded_payment);
 	expect_recent_payment!(bob, RecentPaymentDetails::Fulfilled, payment_id);
 }
 
@@ -1483,11 +1484,11 @@ fn pays_bolt12_invoice_asynchronously() {
 		Err(Bolt12PaymentError::DuplicateInvoice),
 	);
 
-	route_bolt12_payment(bob, &[alice], &invoice);
+	let blinded_payment = route_bolt12_payment(bob, &[alice], &invoice);
 	expect_recent_payment!(bob, RecentPaymentDetails::Pending, payment_id);
 
 	// Include the sender-paid dummy-hop fee when checking the final payment fee.
-	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, Some(50));
+	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, blinded_payment);
 	expect_recent_payment!(bob, RecentPaymentDetails::Fulfilled, payment_id);
 
 	assert_eq!(
@@ -1565,7 +1566,7 @@ fn creates_offer_with_blinded_path_using_unannounced_introduction_node() {
 	}
 	assert_eq!(reply_path.introduction_node(), &IntroductionNode::NodeId(bob_id));
 
-	route_bolt12_payment(bob, &[alice], &invoice);
+	let blinded_payment = route_bolt12_payment(bob, &[alice], &invoice);
 	expect_recent_payment!(bob, RecentPaymentDetails::Pending, payment_id);
 
 	// When the payer is the introduction node of a blinded path, LDK doesn't
@@ -1580,7 +1581,7 @@ fn creates_offer_with_blinded_path_using_unannounced_introduction_node() {
 	// longer blinded route, so the overpayment shows up in tests.
 	//
 	// Include the 1,000-msat introduction-node fee and the sender-paid dummy-hop fee.
-	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, Some(1050));
+	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, blinded_payment);
 	expect_recent_payment!(bob, RecentPaymentDetails::Fulfilled, payment_id);
 }
 
@@ -2395,7 +2396,7 @@ fn fails_paying_invoice_more_than_once() {
 	let payment_context = PaymentContext::Bolt12Refund(Bolt12RefundContext { payment_metadata: None, invoice_request: Some(refund.invoice_request_fields()) });
 	let (invoice1, _) = extract_invoice(david, &onion_message);
 
-	route_bolt12_payment(david, &[charlie, bob, alice], &invoice1);
+	let blinded_payment = route_bolt12_payment(david, &[charlie, bob, alice], &invoice1);
 	expect_recent_payment!(david, RecentPaymentDetails::Pending, payment_id);
 
 	disconnect_peers(alice, &[charlie]);
@@ -2423,7 +2424,7 @@ fn fails_paying_invoice_more_than_once() {
 	// Paying only the first invoice does not change its fee accounting. Include the
 	// sender-paid dummy-hop fee when checking the final payment fee.
 	claim_bolt12_payment(
-		david, &[charlie, bob, alice], payment_context, &invoice1, Some(50),
+		david, &[charlie, bob, alice], payment_context, &invoice1, blinded_payment,
 	);
 	expect_recent_payment!(david, RecentPaymentDetails::Fulfilled, payment_id);
 }
@@ -2562,7 +2563,7 @@ fn rejects_keysend_to_non_static_invoice_path() {
 	let invoice = extract_invoice(&nodes[0], &invoice_om).0;
 	nodes[0].onion_messenger.handle_onion_message(nodes[1].node.get_our_node_id(), &invoice_om);
 
-	route_bolt12_payment(&nodes[0], &[&nodes[1]], &invoice);
+	let blinded_payment = route_bolt12_payment(&nodes[0], &[&nodes[1]], &invoice);
 	expect_recent_payment!(nodes[0], RecentPaymentDetails::Pending, payment_id);
 
 	let payment_preimage = match get_event!(nodes[1], Event::PaymentClaimable) {
@@ -2573,7 +2574,7 @@ fn rejects_keysend_to_non_static_invoice_path() {
 	let expected_route = &[&[&nodes[1]][..]];
 	claim_payment_along_route(ClaimAlongRouteArgs::new(
 		&nodes[0], expected_route, payment_preimage,
-	));
+	).with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(amt_msat)));
 	expect_recent_payment!(&nodes[0], RecentPaymentDetails::Fulfilled, payment_id);
 
 	// Time out the payment from recent payments so we can attempt to pay it again via keysend.
@@ -2600,7 +2601,7 @@ fn rejects_keysend_to_non_static_invoice_path() {
 	let args = PassAlongPathArgs::new(&nodes[0], route[0], amt_msat, payment_hash, ev)
 		.with_payment_preimage(payment_preimage)
 		.expect_failure(HTLCHandlingFailureType::Receive { payment_hash })
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_dummy_hops(DEFAULT_PAYMENT_DUMMY_HOPS);
 	do_pass_along_path(args);
 	let mut updates = get_htlc_update_msgs(&nodes[1], &nodes[0].node.get_our_node_id());
 	nodes[0].node.handle_update_fail_malformed_htlc(nodes[1].node.get_our_node_id(), &updates.update_fail_malformed_htlcs[0]);
@@ -2665,13 +2666,13 @@ fn no_double_pay_with_stale_channelmanager() {
 	let ev = remove_first_msg_event_to_node(&bob_id, &mut events);
 	let args = PassAlongPathArgs::new(&nodes[0], expected_route[0], amt_msat, payment_hash, ev)
 		.without_clearing_recipient_events()
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_dummy_hops(DEFAULT_PAYMENT_DUMMY_HOPS);
 	do_pass_along_path(args);
 
 	let ev = remove_first_msg_event_to_node(&bob_id, &mut events);
 	let args = PassAlongPathArgs::new(&nodes[0], expected_route[0], amt_msat, payment_hash, ev)
 		.without_clearing_recipient_events()
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_dummy_hops(DEFAULT_PAYMENT_DUMMY_HOPS);
 	do_pass_along_path(args);
 
 	expect_recent_payment!(nodes[0], RecentPaymentDetails::Pending, payment_id);
@@ -2777,12 +2778,12 @@ fn creates_and_pays_for_phantom_offer() {
 		let (invoice, _) = extract_invoice(&nodes[0], &onion_message);
 		assert_eq!(invoice.amount_msats(), 10_000_000);
 
-		route_bolt12_payment(&nodes[0], &[recipient], &invoice);
+		let blinded_payment = route_bolt12_payment(&nodes[0], &[recipient], &invoice);
 		expect_recent_payment!(&nodes[0], RecentPaymentDetails::Pending, payment_id);
 
 		// Include the sender-paid dummy-hop fee when checking the final payment fee.
 		claim_bolt12_payment(
-			&nodes[0], &[recipient], payment_context, &invoice, Some(50),
+			&nodes[0], &[recipient], payment_context, &invoice, blinded_payment,
 		);
 		expect_recent_payment!(&nodes[0], RecentPaymentDetails::Fulfilled, payment_id);
 
@@ -2840,7 +2841,7 @@ fn creates_and_verifies_payer_proof_after_offer_payment() {
 	assert_eq!(context_payment_id, payment_id);
 
 	// Route the payment
-	route_bolt12_payment(bob, &[alice], &invoice);
+	let blinded_payment = route_bolt12_payment(bob, &[alice], &invoice);
 	expect_recent_payment!(bob, RecentPaymentDetails::Pending, payment_id);
 
 	// Get the payment preimage from Alice's PaymentClaimable event and claim it.
@@ -2866,7 +2867,7 @@ fn creates_and_verifies_payer_proof_after_offer_payment() {
 	// Include the sender-paid dummy-hop fee when checking the final payment fee.
 	let paid_invoice = claim_payment_along_route(
 		ClaimAlongRouteArgs::new(bob, &[&[alice]], payment_preimage)
-			.with_expected_extra_total_fees_msat(50),
+			.with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(invoice.amount_msats())),
 	).0.unwrap();
 	expect_recent_payment!(bob, RecentPaymentDetails::Fulfilled, payment_id);
 
@@ -3002,8 +3003,8 @@ fn pay_for_bolt12_invoice_with_fresh_payment_id() {
 	bob.node.pay_for_bolt12_invoice(&invoice, payment_id, Default::default()).unwrap();
 	expect_recent_payment!(bob, RecentPaymentDetails::Pending, payment_id);
 
-	route_bolt12_payment(bob, &[alice], &invoice);
-	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, Some(50));
+	let blinded_payment = route_bolt12_payment(bob, &[alice], &invoice);
+	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, blinded_payment);
 	expect_recent_payment!(bob, RecentPaymentDetails::Fulfilled, payment_id);
 }
 
@@ -3114,8 +3115,8 @@ fn pay_for_bolt12_invoice_error_cases() {
 		Err(Bolt12PaymentError::UnknownRequiredFeatures),
 	);
 
-	route_bolt12_payment(bob, &[alice], &invoice);
-	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, Some(50));
+	let blinded_payment = route_bolt12_payment(bob, &[alice], &invoice);
+	claim_bolt12_payment(bob, &[alice], payment_context, &invoice, blinded_payment);
 	expect_recent_payment!(bob, RecentPaymentDetails::Fulfilled, payment_id);
 }
 
@@ -3164,7 +3165,8 @@ fn pay_for_bolt12_invoice_partial_amount() {
 	// The HTLC carries the partial amount plus the blinded path's fees, not the full invoice
 	// amount.
 	if let crate::ln::msgs::MessageSendEvent::UpdateHTLCs { ref updates, .. } = ev {
-		assert_eq!(updates.update_add_htlcs[0].amount_msat, partial_amount + 25);
+		assert_eq!(updates.update_add_htlcs[0].amount_msat, partial_amount + invoice.payment_paths()[0].payinfo.fee_base_msat as u64
+			+ partial_amount * invoice.payment_paths()[0].payinfo.fee_proportional_millionths as u64 / 1_000_000);
 	} else {
 		panic!("Expected UpdateHTLCs");
 	}
@@ -3173,7 +3175,7 @@ fn pay_for_bolt12_invoice_partial_amount() {
 		PassAlongPathArgs::new(bob, &[alice], partial_amount, payment_hash, ev)
 			.without_clearing_recipient_events()
 			.without_claimable_event()
-			.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS])
+			.with_dummy_hops(DEFAULT_PAYMENT_DUMMY_HOPS)
 	);
 
 	// Alice has not emitted PaymentClaimable: total_mpp_amount_msat in the onion equals the
@@ -3229,11 +3231,12 @@ fn pay_for_bolt12_invoice_partial_amount_multi_payer() {
 	let mut events = bob.node.get_and_clear_pending_msg_events();
 	assert_eq!(events.len(), 1);
 	let ev = remove_first_msg_event_to_node(&alice_id, &mut events);
+	let first_payment = BlindedPaymentExpectations::from_htlc(&[alice], &ev);
 	do_pass_along_path(
 		PassAlongPathArgs::new(bob, &[alice], partial_amount, payment_hash, ev)
 			.without_clearing_recipient_events()
 			.without_claimable_event()
-			.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]),
+			.with_dummy_hops(DEFAULT_PAYMENT_DUMMY_HOPS),
 	);
 	assert!(alice.node.get_and_clear_pending_events().is_empty());
 
@@ -3244,9 +3247,11 @@ fn pay_for_bolt12_invoice_partial_amount_multi_payer() {
 	let mut events = carol.node.get_and_clear_pending_msg_events();
 	assert_eq!(events.len(), 1);
 	let ev = remove_first_msg_event_to_node(&alice_id, &mut events);
+	let second_payment = BlindedPaymentExpectations::from_htlc(&[alice], &ev);
+	let expected_received = first_payment.received_msat + second_payment.received_msat;
 	let claimable = do_pass_along_path(
-		PassAlongPathArgs::new(carol, &[alice], invoice_amount + 20, payment_hash, ev)
-			.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]),
+		PassAlongPathArgs::new(carol, &[alice], expected_received, payment_hash, ev)
+			.with_dummy_hops(DEFAULT_PAYMENT_DUMMY_HOPS),
 	)
 	.unwrap();
 
@@ -3258,7 +3263,7 @@ fn pay_for_bolt12_invoice_partial_amount_multi_payer() {
 	// Claiming releases a fulfill to each payer, and each payer sees PaymentSent.
 	alice.node.claim_funds(payment_preimage, Default::default());
 	check_added_monitors(alice, 2);
-	expect_payment_claimed!(alice, payment_hash, invoice_amount + 20);
+	expect_payment_claimed!(alice, payment_hash, expected_received);
 
 	let mut fulfill_events = alice.node.get_and_clear_pending_msg_events();
 	assert_eq!(fulfill_events.len(), 2);

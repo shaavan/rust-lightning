@@ -12,8 +12,8 @@ use alloc::collections::BTreeMap;
 use crate::blinded_path::message::{
 	BlindedMessagePath, MessageContext, NextMessageHop, OffersContext,
 };
+use crate::blinded_path::payment::PaymentContext;
 use crate::blinded_path::payment::{AsyncBolt12OfferContext, BlindedPaymentTlvs};
-use crate::blinded_path::payment::{DummyTlvs, PaymentContext};
 use crate::chain::channelmonitor::{HTLC_FAIL_BACK_BUFFER, LATENCY_GRACE_PERIOD_BLOCKS};
 use crate::events::{
 	Event, EventsProvider, HTLCHandlingFailureReason, HTLCHandlingFailureType, PaidBolt12Invoice,
@@ -995,12 +995,15 @@ fn ignore_duplicate_invoice() {
 	check_added_monitors(&sender, 1);
 
 	let route: &[&[&Node]] = &[&[always_online_node, async_recipient]];
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(route[0], &ev);
 	let args = PassAlongPathArgs::new(sender, route[0], amt_msat, payment_hash, ev)
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	let claimable_ev = do_pass_along_path(args).unwrap();
 	let keysend_preimage = extract_payment_preimage(&claimable_ev);
-	let (res, _) =
-		claim_payment_along_route(ClaimAlongRouteArgs::new(sender, route, keysend_preimage));
+	let (res, _) = claim_payment_along_route(
+		ClaimAlongRouteArgs::new(sender, route, keysend_preimage)
+			.with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(amt_msat)),
+	);
 	assert_eq!(res, Some(PaidBolt12Invoice::StaticInvoice(static_invoice.clone())));
 
 	// After paying the static invoice, check that regular invoice received from async recipient is ignored.
@@ -1074,9 +1077,10 @@ fn ignore_duplicate_invoice() {
 	let payment_hash = extract_payment_hash(&ev);
 	check_added_monitors(&sender, 1);
 
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(route[0], &ev);
 	let args = PassAlongPathArgs::new(sender, route[0], amt_msat, payment_hash, ev)
 		.without_clearing_recipient_events()
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	do_pass_along_path(args);
 
 	let payment_preimage = match get_event!(async_recipient, Event::PaymentClaimable) {
@@ -1085,7 +1089,10 @@ fn ignore_duplicate_invoice() {
 	};
 
 	// After paying invoice, check that static invoice is ignored.
-	let res = claim_payment(sender, route[0], payment_preimage);
+	let (res, _) = claim_payment_along_route(
+		ClaimAlongRouteArgs::new(sender, route, payment_preimage)
+			.with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(amt_msat)),
+	);
 	assert_eq!(res, Some(PaidBolt12Invoice::Bolt12Invoice(invoice)));
 
 	sender.onion_messenger.handle_onion_message(always_online_node_id, &static_invoice_om);
@@ -1151,12 +1158,15 @@ fn async_receive_flow_success() {
 	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
 
 	let route: &[&[&Node]] = &[&[&nodes[1], &nodes[2]]];
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(route[0], &ev);
 	let args = PassAlongPathArgs::new(&nodes[0], route[0], amt_msat, payment_hash, ev)
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	let claimable_ev = do_pass_along_path(args).unwrap();
 	let keysend_preimage = extract_payment_preimage(&claimable_ev);
-	let (res, _) =
-		claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], route, keysend_preimage));
+	let (res, _) = claim_payment_along_route(
+		ClaimAlongRouteArgs::new(&nodes[0], route, keysend_preimage)
+			.with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(amt_msat)),
+	);
 	assert_eq!(res, Some(PaidBolt12Invoice::StaticInvoice(static_invoice)));
 }
 
@@ -1219,8 +1229,9 @@ fn async_payment_delivers_payment_metadata() {
 	check_added_monitors(&nodes[0], 1);
 
 	let route: &[&[&Node]] = &[&[&nodes[1], &nodes[2]]];
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(route[0], &ev);
 	let args = PassAlongPathArgs::new(&nodes[0], route[0], amt_msat, payment_hash, ev)
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	let claimable_ev = do_pass_along_path(args).unwrap();
 
 	// Verify the `payment_metadata` we injected is surfaced via the `Bolt12OfferContext` of
@@ -1237,8 +1248,10 @@ fn async_payment_delivers_payment_metadata() {
 	}
 
 	let keysend_preimage = extract_payment_preimage(&claimable_ev);
-	let (res, _) =
-		claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], route, keysend_preimage));
+	let (res, _) = claim_payment_along_route(
+		ClaimAlongRouteArgs::new(&nodes[0], route, keysend_preimage)
+			.with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(amt_msat)),
+	);
 	assert_eq!(res, Some(PaidBolt12Invoice::StaticInvoice(static_invoice)));
 }
 
@@ -1474,16 +1487,23 @@ fn async_receive_mpp() {
 		_ => panic!(),
 	};
 
+	let first_payment = BlindedPaymentExpectations::from_htlc(expected_route[0], &ev);
 	let args = PassAlongPathArgs::new(&nodes[0], expected_route[0], amt_msat, payment_hash, ev)
 		.without_claimable_event()
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(first_payment);
 	do_pass_along_path(args);
 
 	let ev = remove_first_msg_event_to_node(&nodes[2].node.get_our_node_id(), &mut events);
-	// Fee aggregation leaves the recipient with 32 msat beyond the requested amount.
-	let args =
-		PassAlongPathArgs::new(&nodes[0], expected_route[1], amt_msat + 32, payment_hash, ev)
-			.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+	// The final event includes the receipts from both actual payment parts.
+	let second_payment = BlindedPaymentExpectations::from_htlc(expected_route[1], &ev);
+	let args = PassAlongPathArgs::new(
+		&nodes[0],
+		expected_route[1],
+		first_payment.received_msat + second_payment.received_msat,
+		payment_hash,
+		ev,
+	)
+	.with_dummy_hops(second_payment.dummy_hops);
 	let claimable_ev = do_pass_along_path(args).unwrap();
 	let keysend_preimage = match claimable_ev {
 		Event::PaymentClaimable {
@@ -1495,7 +1515,10 @@ fn async_receive_mpp() {
 	// Sender fee includes the full dummy-hop fee; recipient events do not split it out.
 	claim_payment_along_route(
 		ClaimAlongRouteArgs::new(&nodes[0], expected_route, keysend_preimage)
-			.with_expected_extra_total_fees_msat(74),
+			.with_expected_extra_total_fees_msat(
+				first_payment.recipient_inbound_msat + second_payment.recipient_inbound_msat
+					- amt_msat,
+			),
 	);
 }
 
@@ -1661,7 +1684,7 @@ fn amount_doesnt_match_invreq() {
 	let args = PassAlongPathArgs::new(&nodes[0], route[0], amt_msat, payment_hash, ev)
 		.without_claimable_event()
 		.expect_failure(HTLCHandlingFailureType::Receive { payment_hash })
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_dummy_hops(DEFAULT_PAYMENT_DUMMY_HOPS);
 	do_pass_along_path(args);
 
 	// Modify the invoice request stored in our outbounds to be the correct one, to make sure the
@@ -1685,11 +1708,15 @@ fn amount_doesnt_match_invreq() {
 				ev, MessageSendEvent::UpdateHTLCs { ref updates, .. } if updates.update_add_htlcs.len() == 1));
 	check_added_monitors(&nodes[0], 1);
 	let route: &[&[&Node]] = &[&[&nodes[2], &nodes[3]]];
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(route[0], &ev);
 	let args = PassAlongPathArgs::new(&nodes[0], route[0], amt_msat, payment_hash, ev)
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	let claimable_ev = do_pass_along_path(args).unwrap();
 	let keysend_preimage = extract_payment_preimage(&claimable_ev);
-	claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], route, keysend_preimage));
+	claim_payment_along_route(
+		ClaimAlongRouteArgs::new(&nodes[0], route, keysend_preimage)
+			.with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(amt_msat)),
+	);
 }
 
 #[test]
@@ -1881,8 +1908,9 @@ fn invalid_async_receive_with_retry<F1, F2>(
 	let payment_hash = extract_payment_hash(&ev);
 
 	let route: &[&[&Node]] = &[&[&nodes[1], &nodes[2]]];
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(route[0], &ev);
 	let args = PassAlongPathArgs::new(&nodes[0], route[0], amt_msat, payment_hash, ev)
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	do_pass_along_path(args);
 
 	// Fail the HTLC backwards to enable us to more easily modify the now-Retryable outbound to test
@@ -1910,7 +1938,7 @@ fn invalid_async_receive_with_retry<F1, F2>(
 	let args = PassAlongPathArgs::new(&nodes[0], route[0], amt_msat, payment_hash, ev)
 		.without_claimable_event()
 		.expect_failure(HTLCHandlingFailureType::Receive { payment_hash })
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_dummy_hops(DEFAULT_PAYMENT_DUMMY_HOPS);
 	do_pass_along_path(args);
 	fail_blinded_htlc_backwards(payment_hash, 1, &[&nodes[0], &nodes[1], &nodes[2]], true);
 
@@ -1922,11 +1950,15 @@ fn invalid_async_receive_with_retry<F1, F2>(
 	let mut ev = remove_first_msg_event_to_node(&nodes[1].node.get_our_node_id(), &mut events);
 	check_added_monitors(&nodes[0], 1);
 	let route: &[&[&Node]] = &[&[&nodes[1], &nodes[2]]];
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(route[0], &ev);
 	let args = PassAlongPathArgs::new(&nodes[0], route[0], amt_msat, payment_hash, ev)
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	let claimable_ev = do_pass_along_path(args).unwrap();
 	let keysend_preimage = extract_payment_preimage(&claimable_ev);
-	claim_payment_along_route(ClaimAlongRouteArgs::new(&nodes[0], route, keysend_preimage));
+	claim_payment_along_route(
+		ClaimAlongRouteArgs::new(&nodes[0], route, keysend_preimage)
+			.with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(amt_msat)),
+	);
 }
 
 #[cfg_attr(feature = "std", ignore)]
@@ -2561,11 +2593,15 @@ fn refresh_static_invoices_for_used_offers() {
 	check_added_monitors(&sender, 1);
 
 	let route: &[&[&Node]] = &[&[server, recipient]];
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(route[0], &ev);
 	let args = PassAlongPathArgs::new(sender, route[0], amt_msat, payment_hash, ev)
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	let claimable_ev = do_pass_along_path(args).unwrap();
 	let keysend_preimage = extract_payment_preimage(&claimable_ev);
-	let res = claim_payment_along_route(ClaimAlongRouteArgs::new(sender, route, keysend_preimage));
+	let res = claim_payment_along_route(
+		ClaimAlongRouteArgs::new(sender, route, keysend_preimage)
+			.with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(amt_msat)),
+	);
 	assert_eq!(res.0, Some(PaidBolt12Invoice::StaticInvoice(updated_invoice)));
 }
 
@@ -2896,11 +2932,15 @@ fn invoice_server_is_not_channel_peer() {
 	check_added_monitors(&sender, 1);
 
 	let route: &[&[&Node]] = &[&[forwarding_node, recipient]];
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(route[0], &ev);
 	let args = PassAlongPathArgs::new(sender, route[0], amt_msat, payment_hash, ev)
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	let claimable_ev = do_pass_along_path(args).unwrap();
 	let keysend_preimage = extract_payment_preimage(&claimable_ev);
-	let res = claim_payment_along_route(ClaimAlongRouteArgs::new(sender, route, keysend_preimage));
+	let res = claim_payment_along_route(
+		ClaimAlongRouteArgs::new(sender, route, keysend_preimage)
+			.with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(amt_msat)),
+	);
 	assert_eq!(res.0, Some(PaidBolt12Invoice::StaticInvoice(invoice)));
 }
 
@@ -3136,14 +3176,17 @@ fn async_payment_e2e() {
 	check_added_monitors(&sender_lsp, 1);
 
 	let path: &[&Node] = &[invoice_server, recipient];
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(path, &ev);
 	let args = PassAlongPathArgs::new(sender_lsp, path, amt_msat, payment_hash, ev)
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	let claimable_ev = do_pass_along_path(args).unwrap();
 
 	let route: &[&[&Node]] = &[&[sender_lsp, invoice_server, recipient]];
 	let keysend_preimage = extract_payment_preimage(&claimable_ev);
-	let (res, _) =
-		claim_payment_along_route(ClaimAlongRouteArgs::new(sender, route, keysend_preimage));
+	let (res, _) = claim_payment_along_route(
+		ClaimAlongRouteArgs::new(sender, route, keysend_preimage)
+			.with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(amt_msat)),
+	);
 	assert_eq!(res, Some(PaidBolt12Invoice::StaticInvoice(static_invoice)));
 }
 
@@ -3393,14 +3436,17 @@ fn do_intercepted_hold_htlc(replay_release: bool) {
 	check_added_monitors(&lsp, 1);
 
 	let path: &[&Node] = &[recipient];
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(path, &ev);
 	let args = PassAlongPathArgs::new(lsp, path, amt_msat, payment_hash, ev)
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	let claimable_ev = do_pass_along_path(args).unwrap();
 
 	let route: &[&[&Node]] = &[&[lsp, recipient]];
 	let keysend_preimage = extract_payment_preimage(&claimable_ev);
-	let (res, _) =
-		claim_payment_along_route(ClaimAlongRouteArgs::new(sender, route, keysend_preimage));
+	let (res, _) = claim_payment_along_route(
+		ClaimAlongRouteArgs::new(sender, route, keysend_preimage)
+			.with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(amt_msat)),
+	);
 	assert_eq!(res, Some(PaidBolt12Invoice::StaticInvoice(static_invoice)));
 }
 
@@ -3431,7 +3477,22 @@ fn async_payment_mpp() {
 	// We open a public channel between LSP1 and LSP2 to ensure they are announced nodes.
 	create_unannounced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 0);
 	create_unannounced_chan_between_nodes_with_value(&nodes, 0, 2, 1_000_000, 0);
-	create_announced_chan_between_nodes_with_value(&nodes, 1, 2, 1_000_000, 0);
+
+	let (mut lsp_a_update, mut lsp_b_update, _, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 1, 2, 1_000_000, 0);
+
+	// This test expects two payment parts: sender -> LSP1 -> recipient and
+	// sender -> LSP2 -> recipient. The public channel makes both LSPs announced nodes,
+	// but also allows sender -> LSP1 -> LSP2 -> recipient (or the reverse LSP order).
+	// Different dummy fees can make a route through both LSPs cheaper. Disable both
+	// directions of their public channel in the sender's graph to keep both LSPs announced
+	// while ensuring each payment part goes through only one LSP.
+	for update in [&mut lsp_a_update.contents, &mut lsp_b_update.contents] {
+		update.timestamp += 1;
+		update.channel_flags |= 2;
+		nodes[0].network_graph.update_channel_unsigned(update).unwrap();
+	}
+
 	create_unannounced_chan_between_nodes_with_value(&nodes, 1, 3, 1_000_000, 0);
 	create_unannounced_chan_between_nodes_with_value(&nodes, 2, 3, 1_000_000, 0);
 	unify_blockheight_across_nodes(&nodes);
@@ -3496,9 +3557,10 @@ fn async_payment_mpp() {
 	let mut events = lsp_a.node.get_and_clear_pending_msg_events();
 	assert_eq!(events.len(), 1);
 	let ev = remove_first_msg_event_to_node(&recipient.node.get_our_node_id(), &mut events);
+	let first_payment = BlindedPaymentExpectations::from_htlc(expected_path, &ev);
 	let args = PassAlongPathArgs::new(lsp_a, expected_path, amt_msat, payment_hash, ev)
 		.without_claimable_event()
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(first_payment);
 	do_pass_along_path(args);
 
 	lsp_b.node.process_pending_htlc_forwards();
@@ -3506,9 +3568,16 @@ fn async_payment_mpp() {
 	let mut events = lsp_b.node.get_and_clear_pending_msg_events();
 	assert_eq!(events.len(), 1);
 	let ev = remove_first_msg_event_to_node(&recipient.node.get_our_node_id(), &mut events);
-	// Fee aggregation leaves the recipient with 242 msat beyond the requested amount.
-	let args = PassAlongPathArgs::new(lsp_b, expected_path, amt_msat + 242, payment_hash, ev)
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+	// The final event includes the receipts from both actual payment parts.
+	let second_payment = BlindedPaymentExpectations::from_htlc(expected_path, &ev);
+	let args = PassAlongPathArgs::new(
+		lsp_b,
+		expected_path,
+		first_payment.received_msat + second_payment.received_msat,
+		payment_hash,
+		ev,
+	)
+	.with_dummy_hops(second_payment.dummy_hops);
 	let claimable_ev = do_pass_along_path(args).unwrap();
 
 	let keysend_preimage = match claimable_ev {
@@ -3523,7 +3592,10 @@ fn async_payment_mpp() {
 	// Sender fee includes the full dummy-hop fee; recipient events do not split it out.
 	claim_payment_along_route(
 		ClaimAlongRouteArgs::new(sender, expected_route, keysend_preimage)
-			.with_expected_extra_total_fees_msat(599),
+			.with_expected_extra_total_fees_msat(
+				first_payment.recipient_inbound_msat + second_payment.recipient_inbound_msat
+					- amt_msat,
+			),
 	);
 }
 
@@ -3648,14 +3720,17 @@ fn release_htlc_races_htlc_onion_decode() {
 	check_added_monitors(&sender_lsp, 1);
 
 	let path: &[&Node] = &[invoice_server, recipient];
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(path, &ev);
 	let args = PassAlongPathArgs::new(sender_lsp, path, amt_msat, payment_hash, ev)
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	let claimable_ev = do_pass_along_path(args).unwrap();
 
 	let route: &[&[&Node]] = &[&[sender_lsp, invoice_server, recipient]];
 	let keysend_preimage = extract_payment_preimage(&claimable_ev);
-	let (res, _) =
-		claim_payment_along_route(ClaimAlongRouteArgs::new(sender, route, keysend_preimage));
+	let (res, _) = claim_payment_along_route(
+		ClaimAlongRouteArgs::new(sender, route, keysend_preimage)
+			.with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(amt_msat)),
+	);
 	assert_eq!(res, Some(PaidBolt12Invoice::StaticInvoice(static_invoice)));
 }
 
@@ -3812,13 +3887,16 @@ fn async_payment_e2e_release_before_hold_registered() {
 	check_added_monitors(&sender_lsp, 1);
 
 	let path: &[&Node] = &[invoice_server, recipient];
+	let blinded_payment = BlindedPaymentExpectations::from_htlc(path, &ev);
 	let args = PassAlongPathArgs::new(sender_lsp, path, amt_msat, payment_hash, ev)
-		.with_dummy_tlvs(&[DummyTlvs::default(); DEFAULT_PAYMENT_DUMMY_HOPS]);
+		.with_blinded_payment(blinded_payment);
 	let claimable_ev = do_pass_along_path(args).unwrap();
 
 	let route: &[&[&Node]] = &[&[sender_lsp, invoice_server, recipient]];
 	let keysend_preimage = extract_payment_preimage(&claimable_ev);
-	let (res, _) =
-		claim_payment_along_route(ClaimAlongRouteArgs::new(sender, route, keysend_preimage));
+	let (res, _) = claim_payment_along_route(
+		ClaimAlongRouteArgs::new(sender, route, keysend_preimage)
+			.with_expected_extra_total_fees_msat(blinded_payment.recipient_excess_msat(amt_msat)),
+	);
 	assert_eq!(res, Some(PaidBolt12Invoice::StaticInvoice(static_invoice)));
 }
