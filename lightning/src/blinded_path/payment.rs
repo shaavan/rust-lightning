@@ -11,6 +11,9 @@
 
 use alloc::collections::BTreeMap;
 
+use bitcoin::hashes::hmac::{Hmac, HmacEngine};
+use bitcoin::hashes::sha256::Hash as Sha256;
+use bitcoin::hashes::{Hash, HashEngine};
 use bitcoin::secp256k1::ecdh::SharedSecret;
 use bitcoin::secp256k1::{self, PublicKey, Secp256k1, SecretKey};
 
@@ -454,13 +457,10 @@ impl ForwardTlvsInfo for TrampolineForwardTlvs {
 	}
 }
 
-#[cfg(not(any(test, feature = "_externalize_tests")))]
 /// Common CLTV expiry deltas eligible for dummy-hop relay policies.
 const DUMMY_CLTV_EXPIRY_DELTAS: &[u16] = &[40, 80, 144];
-#[cfg(not(any(test, feature = "_externalize_tests")))]
 /// Common proportional fees eligible for dummy-hop relay policies.
 const DUMMY_FEE_PROPORTIONAL_MILLIONTHS: &[u32] = &[0, 1, 10, 100];
-#[cfg(not(any(test, feature = "_externalize_tests")))]
 /// Common base fees eligible for dummy-hop relay policies.
 const DUMMY_FEE_BASE_MSATS: &[u32] = &[0, 1_000];
 
@@ -501,20 +501,25 @@ impl DummyTlvs {
 	/// returned, which the caller must use in place of `receive_constraints` when building that
 	/// hop.
 	///
+	/// Relay policies are derived from `local_node_receive_key`, `introduction_node_id`, and each
+	/// dummy hop's position. Use the same key and introduction node across invoices and offers
+	/// to prevent repeated invoices from providing fresh dummy-policy samples. When the recipient
+	/// is itself the introduction node, pass its node id.
+	///
 	/// Returns `Err(())` if the accumulated CLTV expiry would overflow.
-	pub fn new_dummy_tail_from_receive_constraints<ES: EntropySource>(
-		num_hops: usize, receive_constraints: PaymentConstraints, entropy_source: &ES,
+	pub fn new_dummy_tail_from_receive_constraints(
+		num_hops: usize, receive_constraints: PaymentConstraints,
+		local_node_receive_key: ReceiveAuthKey, introduction_node_id: PublicKey,
 	) -> Result<(Vec<Self>, PaymentConstraints), ()> {
-		#[cfg(any(test, feature = "_externalize_tests"))]
-		let _ = entropy_source;
-
 		let mut dummy_tlvs = Vec::with_capacity(num_hops);
 		let mut last_payment_constraints = receive_constraints;
-		for _ in 0..num_hops {
-			#[cfg(any(test, feature = "_externalize_tests"))]
-			let payment_relay = Self::default_relay();
-			#[cfg(not(any(test, feature = "_externalize_tests")))]
-			let payment_relay = Self::random_relay(entropy_source);
+		// With stable real forwarding policies, independently changing dummy fees and CLTV deltas
+		// across invoices would let a payer separate the padding from the real path's contribution.
+		// Deriving each policy from the same secret and introduction identity prevents those fresh
+		// samples while giving each dummy hop its own selection through its position.
+		for hop_idx in 0..num_hops {
+			let payment_relay =
+				Self::derived_relay(local_node_receive_key, introduction_node_id, hop_idx);
 
 			let payment_constraints =
 				Self::derive_payment_constraints(&payment_relay, last_payment_constraints)?;
@@ -547,29 +552,29 @@ impl DummyTlvs {
 		})
 	}
 
-	#[cfg(any(test, feature = "_externalize_tests"))]
-	/// Returns deterministic dummy-hop relay parameters for tests that require fixed fees and CLTV.
-	fn default_relay() -> PaymentRelay {
-		PaymentRelay { cltv_expiry_delta: 40, fee_proportional_millionths: 1, fee_base_msat: 0 }
-	}
-
-	/// Selects dummy-hop relay parameters by independently sampling each value from common,
-	/// reasonably low network policies.
+	/// Derives stable dummy-hop relay parameters from common, reasonably low network policies.
 	///
-	/// Independent sampling avoids policy correlation between dummy hops and bounds their added fee
-	/// and CLTV requirements.
-	#[cfg(not(any(test, feature = "_externalize_tests")))]
-	fn random_relay<ES: EntropySource>(entropy_source: &ES) -> PaymentRelay {
+	/// The secret key prevents payers from computing dummy policies from the public introduction
+	/// node id. Including the hop's position gives each dummy its own selection while keeping it
+	/// consistent across paths through the same introduction node.
+	fn derived_relay(
+		local_node_receive_key: ReceiveAuthKey, introduction_node_id: PublicKey, hop_idx: usize,
+	) -> PaymentRelay {
 		// Selects one candidate using entropy from the dummy-hop policy seed.
 		fn choose<T: Copy>(values: &[T], byte: u8) -> T {
 			values[byte as usize % values.len()]
 		}
 
-		let random_bytes = entropy_source.get_secure_random_bytes();
+		// The tag separates this derivation from other uses of the receive-auth key.
+		let mut hmac = HmacEngine::<Sha256>::new(&local_node_receive_key.0);
+		hmac.input(b"LDK Dummy Hop Relay Policy");
+		hmac.input(&introduction_node_id.serialize());
+		hmac.input(&(hop_idx as u64).to_be_bytes());
+		let policy_bytes = Hmac::from_engine(hmac).to_byte_array();
 		PaymentRelay {
-			cltv_expiry_delta: choose(DUMMY_CLTV_EXPIRY_DELTAS, random_bytes[0]),
-			fee_proportional_millionths: choose(DUMMY_FEE_PROPORTIONAL_MILLIONTHS, random_bytes[1]),
-			fee_base_msat: choose(DUMMY_FEE_BASE_MSATS, random_bytes[2]),
+			cltv_expiry_delta: choose(DUMMY_CLTV_EXPIRY_DELTAS, policy_bytes[0]),
+			fee_proportional_millionths: choose(DUMMY_FEE_PROPORTIONAL_MILLIONTHS, policy_bytes[1]),
+			fee_base_msat: choose(DUMMY_FEE_BASE_MSATS, policy_bytes[2]),
 		}
 	}
 }
@@ -578,10 +583,13 @@ impl DummyTlvs {
 impl Default for DummyTlvs {
 	/// Returns deterministic dummy-hop TLVs for tests that require fixed relay parameters.
 	fn default() -> Self {
-		// Keep a complete deterministic TLV value for existing tests. Production path construction
-		// derives meaningful constraints once the downstream receive constraints are known.
+		// Tests that construct dummy hops directly can use fixed relay policies and constraints.
 		Self::new(
-			Self::default_relay(),
+			PaymentRelay {
+				cltv_expiry_delta: 40,
+				fee_proportional_millionths: 1,
+				fee_base_msat: 0,
+			},
 			PaymentConstraints { max_cltv_expiry: u32::MAX, htlc_minimum_msat: 0 },
 		)
 	}
@@ -1320,11 +1328,101 @@ mod tests {
 		PaymentForwardNode, PaymentRelay, ReceiveTlvs,
 	};
 	use crate::ln::functional_test_utils::TEST_FINAL_CLTV;
+	use crate::sign::ReceiveAuthKey;
 	use crate::types::features::BlindedHopFeatures;
 	use crate::types::payment::PaymentSecret;
-	use bitcoin::secp256k1::PublicKey;
+	use bitcoin::secp256k1::{PublicKey, Secp256k1, SecretKey};
 
 	use super::{bucket_fee_base_msat, bucket_fee_proportional_millionths};
+
+	/// Checks the policy derivation and the reversal from receiving-hop order into path order.
+	#[test]
+	fn derived_dummy_policies_and_constraints() {
+		let secp_ctx = Secp256k1::new();
+		let mut secret = [0; 32];
+		secret[31] = 1;
+		let introduction =
+			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&secret).unwrap());
+		let constraints = PaymentConstraints { max_cltv_expiry: 1_000, htlc_minimum_msat: 1 };
+		let (dummies, upstream) = DummyTlvs::new_dummy_tail_from_receive_constraints(
+			3,
+			constraints,
+			ReceiveAuthKey([42; 32]),
+			introduction,
+		)
+		.unwrap();
+		let policies: Vec<_> = dummies
+			.iter()
+			.map(|dummy| {
+				let relay = dummy.payment_relay;
+				(relay.cltv_expiry_delta, relay.fee_proportional_millionths, relay.fee_base_msat)
+			})
+			.collect();
+		// These known outputs bind the secret, introduction node, and hop position to the policy.
+		assert_eq!(policies, vec![(80, 10, 0), (144, 1, 1_000), (80, 0, 0)]);
+		let mut downstream = constraints;
+		for dummy in dummies.iter().rev() {
+			downstream.max_cltv_expiry += dummy.payment_relay.cltv_expiry_delta as u32;
+			assert_eq!(dummy.payment_constraints, downstream);
+		}
+		assert_eq!(upstream, downstream);
+		assert_eq!(upstream.max_cltv_expiry, 1_304);
+
+		// No dummy hops leave the receiving constraints unchanged, even at the expiry limit.
+		let exhausted = PaymentConstraints { max_cltv_expiry: u32::MAX, htlc_minimum_msat: 1 };
+		let (empty, unchanged) = DummyTlvs::new_dummy_tail_from_receive_constraints(
+			0,
+			exhausted,
+			ReceiveAuthKey([42; 32]),
+			introduction,
+		)
+		.unwrap();
+		assert!(empty.is_empty());
+		assert_eq!(unchanged, exhausted);
+		// Every selected policy has a positive CLTV delta, so adding one hop must overflow.
+		assert!(DummyTlvs::new_dummy_tail_from_receive_constraints(
+			1,
+			exhausted,
+			ReceiveAuthKey([42; 32]),
+			introduction,
+		)
+		.is_err());
+	}
+
+	/// Receiving constraints may vary per invoice without changing policies. Different node
+	/// secrets or introduction nodes must not share one universal dummy policy sequence.
+	#[test]
+	fn dummy_policies_are_stable_per_introduction_node() {
+		let secp_ctx = Secp256k1::new();
+		let introduction =
+			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[1; 32]).unwrap());
+		let other_introduction =
+			PublicKey::from_secret_key(&secp_ctx, &SecretKey::from_slice(&[2; 32]).unwrap());
+		let constraints = PaymentConstraints { max_cltv_expiry: 1_000, htlc_minimum_msat: 1 };
+		let policies = |key, introduction, constraints| {
+			let (dummies, _) = DummyTlvs::new_dummy_tail_from_receive_constraints(
+				8,
+				constraints,
+				ReceiveAuthKey(key),
+				introduction,
+			)
+			.unwrap();
+			dummies.iter().map(|dummy| dummy.payment_relay).collect::<Vec<_>>()
+		};
+		let expected = policies([42; 32], introduction, constraints);
+		assert_eq!(expected, policies([42; 32], introduction, constraints));
+		assert_eq!(
+			expected,
+			policies(
+				[42; 32],
+				introduction,
+				PaymentConstraints { max_cltv_expiry: 2_000, htlc_minimum_msat: 1_000 }
+			)
+		);
+		// Individual policies may coincide because candidate sets are small; compare entire tails.
+		assert_ne!(expected, policies([43; 32], introduction, constraints));
+		assert_ne!(expected, policies([42; 32], other_introduction, constraints));
+	}
 
 	#[test]
 	fn buckets_forwarding_fees() {

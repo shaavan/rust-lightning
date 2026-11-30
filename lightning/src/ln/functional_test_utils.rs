@@ -39,12 +39,13 @@ use crate::ln::outbound_payment::RecipientOnionFields;
 use crate::ln::outbound_payment::Retry;
 use crate::ln::peer_handler::IgnoringMessageHandler;
 use crate::ln::types::ChannelId;
+use crate::ln::{onion_payment, onion_utils};
 use crate::offers::payer_proof::PaidBolt12Invoice;
 use crate::onion_message::messenger::OnionMessenger;
 use crate::routing::gossip::{NetworkGraph, NetworkUpdate, P2PGossipSync};
 use crate::routing::router::{self, PaymentParameters, Route, RouteParameters};
 use crate::routing::router::{compute_fees, BlindedTail, TrampolineHop};
-use crate::sign::{EntropySource, RandomBytes, ReceiveAuthKey};
+use crate::sign::{EntropySource, NodeSigner, RandomBytes, ReceiveAuthKey, Recipient};
 use crate::types::features::ChannelTypeFeatures;
 use crate::types::features::InitFeatures;
 use crate::types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
@@ -68,7 +69,7 @@ use bitcoin::network::Network;
 use bitcoin::policy::MAX_STANDARD_TX_WEIGHT;
 use bitcoin::pow::CompactTarget;
 use bitcoin::script::ScriptBuf;
-use bitcoin::secp256k1::{ecdsa::Signature, PublicKey, SecretKey};
+use bitcoin::secp256k1::{ecdsa::Signature, PublicKey, Secp256k1, SecretKey};
 use bitcoin::transaction::{self, Version as TxVersion};
 use bitcoin::transaction::{Transaction, TxIn, TxOut};
 use bitcoin::OutPoint as BitcoinOutPoint;
@@ -2104,7 +2105,6 @@ pub fn forge_counterparty_raa(
 ) -> msgs::RevokeAndACK {
 	use crate::ln::channel::Channel;
 	use crate::sign::ChannelSigner;
-	use bitcoin::secp256k1::Secp256k1;
 
 	let per_commitment_secret;
 	let next_per_commitment_point;
@@ -3750,10 +3750,141 @@ pub fn fail_payment_along_path<'a, 'b, 'c>(expected_path: &[&Node<'a, 'b, 'c>]) 
 	}
 }
 
+/// Expected receipt for one blinded payment part, read from the actual outgoing onion.
+/// Dummy fees stay at the recipient but are absent from forwarding events, so keep the
+/// incoming channel amount separately from the amount left after peeling the dummy layers.
+#[derive(Clone, Copy)]
+pub struct BlindedPaymentExpectations {
+	pub received_msat: u64,
+	pub recipient_inbound_msat: u64,
+	pub dummy_hops: usize,
+}
+
+impl BlindedPaymentExpectations {
+	/// Returns how much the amount entering the recipient exceeds the requested payment
+	/// amount. This includes dummy-hop fees and any overpayment.
+	///
+	/// Uses the incoming channel amount, before dummy-hop fees are deducted.
+	pub fn recipient_excess_msat(&self, requested_amount_msat: u64) -> u64 {
+		self.recipient_inbound_msat
+			.checked_sub(requested_amount_msat)
+			.expect("Recipient's incoming amount must cover the requested payment")
+	}
+
+	/// Reads a copy of the outgoing payment to work out how much the recipient should receive
+	/// and how many dummy hops it must process. Tests use these values to check the payment's
+	/// actual result instead of assuming that every dummy hop charges a fixed fee.
+	///
+	/// Uses the test nodes' keys to open the payment's encrypted layers without sending it or
+	/// changing the original message. It works regardless of how the dummy-hop fees were chosen.
+	/// This test helper does not support trampoline payments. They contain an extra, nested
+	///
+	/// This test helper does not support trampoline payments. They contain an extra, nested
+	/// payment onion that this helper does not decode. It panics if it encounters a trampoline hop.
+	pub fn from_htlc(path: &[&Node], event: &MessageSendEvent) -> Self {
+		let mut msg = match event {
+			MessageSendEvent::UpdateHTLCs { updates, .. } => {
+				assert_eq!(updates.update_add_htlcs.len(), 1);
+				updates.update_add_htlcs[0].clone()
+			},
+			_ => panic!("Expected an outgoing HTLC"),
+		};
+		let secp_ctx = Secp256k1::new();
+		let mut recipient_inbound_msat = None;
+		let mut dummy_hops = 0;
+		for (index, node) in path.iter().enumerate() {
+			loop {
+				let (hop, details) = onion_payment::decode_incoming_update_add_htlc_onion(
+					&msg,
+					node.keys_manager,
+					node.logger,
+					&secp_ctx,
+				)
+				.unwrap_or_else(|_| panic!("Cannot decode expected payment path"));
+				let (hmac, bytes, blinding_point) = match hop {
+					onion_utils::Hop::Dummy {
+						dummy_hop_data,
+						next_hop_hmac,
+						new_packet_bytes,
+						..
+					} => {
+						assert_eq!(index, path.len() - 1);
+						recipient_inbound_msat.get_or_insert(msg.amount_msat);
+						dummy_hops += 1;
+						msg = onion_utils::peel_dummy_hop_update_add_htlc(
+							&msg,
+							dummy_hop_data,
+							next_hop_hmac,
+							new_packet_bytes,
+							details.unwrap(),
+							node.keys_manager,
+							&secp_ctx,
+						);
+						continue;
+					},
+					onion_utils::Hop::BlindedReceive { .. } => {
+						assert_eq!(index, path.len() - 1);
+						return Self {
+							received_msat: msg.amount_msat,
+							recipient_inbound_msat: recipient_inbound_msat
+								.unwrap_or(msg.amount_msat),
+							dummy_hops,
+						};
+					},
+					onion_utils::Hop::Forward { next_hop_hmac, new_packet_bytes, .. } => {
+						(next_hop_hmac, new_packet_bytes, None)
+					},
+					onion_utils::Hop::BlindedForward {
+						next_hop_data,
+						next_hop_hmac,
+						new_packet_bytes,
+						..
+					} => {
+						let current_blinding_point =
+							next_hop_data.intro_node_blinding_point.or(msg.blinding_point);
+						let next_blinding_point =
+							match (next_hop_data.next_blinding_override, current_blinding_point) {
+								(Some(point), _) => Some(point),
+								(None, Some(point)) => {
+									let shared_secret = node
+										.keys_manager
+										.ecdh(Recipient::Node, &point, None)
+										.unwrap();
+									let next_point = onion_utils::next_hop_pubkey(
+										&secp_ctx,
+										point,
+										&shared_secret.secret_bytes(),
+									)
+									.unwrap();
+									Some(next_point)
+								},
+								(None, None) => None,
+							};
+						(next_hop_hmac, new_packet_bytes, next_blinding_point)
+					},
+					_ => panic!("Expected ordinary blinded payment forwarding"),
+				};
+				let details = details.unwrap();
+				msg.onion_routing_packet = msgs::OnionPacket {
+					version: 0,
+					public_key: details.next_packet_pubkey,
+					hop_data: bytes,
+					hmac,
+				};
+				msg.amount_msat = details.outgoing_amt_msat;
+				msg.cltv_expiry = details.outgoing_cltv_value;
+				msg.blinding_point = blinding_point;
+				break;
+			}
+		}
+		panic!("Expected a receiving hop");
+	}
+}
+
 pub struct PassAlongPathArgs<'a, 'b, 'c, 'd> {
 	pub origin_node: &'a Node<'b, 'c, 'd>,
 	pub expected_path: &'a [&'a Node<'b, 'c, 'd>],
-	pub dummy_tlvs: Vec<DummyTlvs>,
+	pub dummy_hops: usize,
 	pub recv_value: u64,
 	pub payment_hash: PaymentHash,
 	pub payment_secret: Option<PaymentSecret>,
@@ -3776,7 +3907,7 @@ impl<'a, 'b, 'c, 'd> PassAlongPathArgs<'a, 'b, 'c, 'd> {
 		Self {
 			origin_node,
 			expected_path,
-			dummy_tlvs: vec![],
+			dummy_hops: 0,
 			recv_value,
 			payment_hash,
 			payment_secret: None,
@@ -3826,7 +3957,23 @@ impl<'a, 'b, 'c, 'd> PassAlongPathArgs<'a, 'b, 'c, 'd> {
 		self
 	}
 	pub fn with_dummy_tlvs(mut self, dummy_tlvs: &[DummyTlvs]) -> Self {
-		self.dummy_tlvs = dummy_tlvs.to_vec();
+		self.dummy_hops = dummy_tlvs.len();
+		self
+	}
+	/// Processes this many dummy layers before checking the receiving event. Callers expecting
+	/// failure can specify the count without decoding the deliberately invalid payment onion.
+	pub fn with_dummy_hops(mut self, dummy_hops: usize) -> Self {
+		self.dummy_hops = dummy_hops;
+		self
+	}
+	/// Checks receipt against the decoded payment part instead of a fixed dummy-fee estimate.
+	/// MPP callers supply the combined receipt explicitly when delivering the final part.
+	pub fn with_blinded_payment(mut self, payment: BlindedPaymentExpectations) -> Self {
+		if self.payment_claimable_expected {
+			assert!(payment.received_msat >= self.recv_value);
+		}
+		self.recv_value = payment.received_msat;
+		self.dummy_hops = payment.dummy_hops;
 		self
 	}
 	pub fn with_payment_claimable_cltv(mut self, cltv: u32) -> Self {
@@ -3839,7 +3986,7 @@ pub fn do_pass_along_path<'a, 'b, 'c>(args: PassAlongPathArgs) -> Option<Event> 
 	let PassAlongPathArgs {
 		origin_node,
 		expected_path,
-		dummy_tlvs,
+		dummy_hops,
 		recv_value,
 		payment_hash: our_payment_hash,
 		payment_secret: our_payment_secret,
@@ -3879,7 +4026,7 @@ pub fn do_pass_along_path<'a, 'b, 'c>(args: PassAlongPathArgs) -> Option<Event> 
 			// At the final hop, the incoming packet contains N dummy-hop layers
 			// before the real HTLC. Each call to `process_pending_htlc_forwards`
 			// strips exactly one dummy layer, so we call it N times.
-			for _ in 0..dummy_tlvs.len() {
+			for _ in 0..dummy_hops {
 				assert!(node.node.needs_pending_htlc_processing());
 				node.node.process_pending_htlc_forwards();
 			}
