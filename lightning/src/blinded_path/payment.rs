@@ -454,13 +454,10 @@ impl ForwardTlvsInfo for TrampolineForwardTlvs {
 	}
 }
 
-#[cfg(not(any(test, feature = "_externalize_tests")))]
 /// Common CLTV expiry deltas eligible for dummy-hop relay policies.
 const DUMMY_CLTV_EXPIRY_DELTAS: &[u16] = &[40, 80, 144];
-#[cfg(not(any(test, feature = "_externalize_tests")))]
 /// Common proportional fees eligible for dummy-hop relay policies.
 const DUMMY_FEE_PROPORTIONAL_MILLIONTHS: &[u32] = &[0, 1, 10, 100];
-#[cfg(not(any(test, feature = "_externalize_tests")))]
 /// Common base fees eligible for dummy-hop relay policies.
 const DUMMY_FEE_BASE_MSATS: &[u32] = &[0, 1_000];
 
@@ -505,15 +502,9 @@ impl DummyTlvs {
 	pub fn new_dummy_tail_from_receive_constraints<ES: EntropySource>(
 		num_hops: usize, receive_constraints: PaymentConstraints, entropy_source: &ES,
 	) -> Result<(Vec<Self>, PaymentConstraints), ()> {
-		#[cfg(any(test, feature = "_externalize_tests"))]
-		let _ = entropy_source;
-
 		let mut dummy_tlvs = Vec::with_capacity(num_hops);
 		let mut last_payment_constraints = receive_constraints;
 		for _ in 0..num_hops {
-			#[cfg(any(test, feature = "_externalize_tests"))]
-			let payment_relay = Self::default_relay();
-			#[cfg(not(any(test, feature = "_externalize_tests")))]
 			let payment_relay = Self::random_relay(entropy_source);
 
 			let payment_constraints =
@@ -547,18 +538,11 @@ impl DummyTlvs {
 		})
 	}
 
-	#[cfg(any(test, feature = "_externalize_tests"))]
-	/// Returns deterministic dummy-hop relay parameters for tests that require fixed fees and CLTV.
-	fn default_relay() -> PaymentRelay {
-		PaymentRelay { cltv_expiry_delta: 40, fee_proportional_millionths: 1, fee_base_msat: 0 }
-	}
-
 	/// Selects dummy-hop relay parameters by independently sampling each value from common,
 	/// reasonably low network policies.
 	///
 	/// Independent sampling avoids policy correlation between dummy hops and bounds their added fee
 	/// and CLTV requirements.
-	#[cfg(not(any(test, feature = "_externalize_tests")))]
 	fn random_relay<ES: EntropySource>(entropy_source: &ES) -> PaymentRelay {
 		// Selects one candidate using entropy from the dummy-hop policy seed.
 		fn choose<T: Copy>(values: &[T], byte: u8) -> T {
@@ -578,10 +562,13 @@ impl DummyTlvs {
 impl Default for DummyTlvs {
 	/// Returns deterministic dummy-hop TLVs for tests that require fixed relay parameters.
 	fn default() -> Self {
-		// Keep a complete deterministic TLV value for existing tests. Production path construction
-		// derives meaningful constraints once the downstream receive constraints are known.
+		// Tests that construct dummy hops directly can use fixed relay policies and constraints.
 		Self::new(
-			Self::default_relay(),
+			PaymentRelay {
+				cltv_expiry_delta: 40,
+				fee_proportional_millionths: 1,
+				fee_base_msat: 0,
+			},
 			PaymentConstraints { max_cltv_expiry: u32::MAX, htlc_minimum_msat: 0 },
 		)
 	}
