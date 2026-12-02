@@ -3431,7 +3431,16 @@ fn async_payment_mpp() {
 	// We open a public channel between LSP1 and LSP2 to ensure they are announced nodes.
 	create_unannounced_chan_between_nodes_with_value(&nodes, 0, 1, 1_000_000, 0);
 	create_unannounced_chan_between_nodes_with_value(&nodes, 0, 2, 1_000_000, 0);
-	create_announced_chan_between_nodes_with_value(&nodes, 1, 2, 1_000_000, 0);
+	let (mut lsp_a_update, mut lsp_b_update, _, _) =
+		create_announced_chan_between_nodes_with_value(&nodes, 1, 2, 1_000_000, 0);
+	// Each payment part should use one LSP. Keep both LSPs announced, but disable their
+	// public channel in the sender's graph so different dummy fees cannot make a route
+	// through both LSPs cheaper than the two paths this test exercises.
+	for update in [&mut lsp_a_update.contents, &mut lsp_b_update.contents] {
+		update.timestamp += 1;
+		update.channel_flags |= 2;
+		nodes[0].network_graph.update_channel_unsigned(update).unwrap();
+	}
 	create_unannounced_chan_between_nodes_with_value(&nodes, 1, 3, 1_000_000, 0);
 	create_unannounced_chan_between_nodes_with_value(&nodes, 2, 3, 1_000_000, 0);
 	unify_blockheight_across_nodes(&nodes);
