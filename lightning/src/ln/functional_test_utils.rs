@@ -11,8 +11,11 @@
 //! nodes for functional tests.
 
 use crate::blinded_path::payment::{
-	BlindedPaymentPath, DummyTlvs, ForwardNode, PaymentContext, ReceiveTlvs, TrampolineForwardTlvs,
+	amt_to_forward_msat, compute_aggregated_base_prop_fee, BlindedPaymentPath, DummyTlvs,
+	ForwardNode, PaymentConstraints, PaymentContext, PaymentRelay, ReceiveTlvs,
+	TrampolineForwardTlvs,
 };
+use crate::blinded_path::IntroductionNode;
 use crate::chain::channelmonitor::{ChannelMonitor, MonitorEvent, HTLC_FAIL_BACK_BUFFER};
 use crate::chain::transaction::OutPoint;
 use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, Confirm, Listen, Watch};
@@ -44,10 +47,11 @@ use crate::onion_message::messenger::OnionMessenger;
 use crate::routing::gossip::{NetworkGraph, NetworkUpdate, P2PGossipSync};
 use crate::routing::router::{self, PaymentParameters, Route, RouteParameters};
 use crate::routing::router::{compute_fees, BlindedTail, TrampolineHop};
-use crate::sign::{EntropySource, RandomBytes, ReceiveAuthKey};
+use crate::sign::{EntropySource, NodeSigner, RandomBytes, ReceiveAuthKey};
 use crate::types::features::ChannelTypeFeatures;
 use crate::types::features::InitFeatures;
 use crate::types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
+use crate::types::routing::RoutingFees;
 use crate::util::config::{MaxDustHTLCExposure, UserConfig};
 use crate::util::logger::Logger;
 use crate::util::scid_utils;
@@ -3750,10 +3754,168 @@ pub fn fail_payment_along_path<'a, 'b, 'c>(expected_path: &[&Node<'a, 'b, 'c>]) 
 	}
 }
 
+/// Calculates how much a test payment should cost and how much the recipient should report.
+///
+/// The introduction node is where the hidden part of the payment route begins. Paths built by
+/// `DefaultRouter` can include one forwarding step from that node to the recipient, followed by
+/// dummy steps that the recipient processes itself.
+///
+/// Each step has fee rules. The combined fee advertised to the payer can round up, leaving a small
+/// amount beyond the requested payment. These helpers account for those fees and rounding when
+/// checking payment events. Dummy-step fees stay with the recipient, even though they are deducted
+/// from the amount reported as received.
+pub struct BlindedPaymentExpectations {
+	/// Fee rules in path order: the real forwarding step, if present, then the dummy steps.
+	relay_policies: Vec<PaymentRelay>,
+	/// Zero when the recipient starts the hidden path, or one when another node forwards to it.
+	real_hop_count: usize,
+	/// A payer that is already the introduction node sends directly to the next step.
+	payer_is_introduction_node: bool,
+}
+
+impl BlindedPaymentExpectations {
+	/// Finds the invoice path that starts at `introduction` and builds its expected amounts.
+	///
+	/// Also checks that the invoice's combined fee matches the fee calculated from that node's
+	/// forwarding rules and the recipient's dummy steps. A missing path or a fee mismatch fails
+	/// the test here.
+	pub fn from_paths(
+		origin: &Node, recipient: &Node, introduction: &Node, paths: &[BlindedPaymentPath],
+	) -> Self {
+		let introduction_id = IntroductionNode::NodeId(introduction.node.get_our_node_id());
+		let path = paths
+			.iter()
+			.find(|path| path.introduction_node() == &introduction_id)
+			.expect("No blinded path has the expected introduction node");
+		let payment = Self::new(origin, recipient, introduction);
+		let fees = payment.aggregate_fees();
+		assert_eq!(fees.base_msat, path.payinfo.fee_base_msat);
+		assert_eq!(fees.proportional_millionths, path.payinfo.fee_proportional_millionths);
+		payment
+	}
+
+	/// Builds expectations for a payment from `origin` to `recipient` through `introduction`.
+	///
+	/// Reads the introduction node's fee for forwarding to the recipient, then selects the dummy
+	/// steps using the same inputs as path construction. When the introduction node is the
+	/// recipient itself, the path contains only dummy steps before receiving the payment.
+	pub fn new(origin: &Node, recipient: &Node, introduction: &Node) -> Self {
+		let introduction_id = introduction.node.get_our_node_id();
+		let mut relay_policies = Vec::new();
+		if introduction_id != recipient.node.get_our_node_id() {
+			let channels = recipient.node.list_channels();
+			let forwarding_info = channels
+				.iter()
+				.find(|channel| channel.counterparty.node_id == introduction_id)
+				.unwrap()
+				.counterparty
+				.forwarding_info
+				.unwrap();
+			relay_policies.push(PaymentRelay::try_from(forwarding_info).unwrap());
+		}
+		let real_hop_count = relay_policies.len();
+		// Only the fees are needed here. Small, valid receiving limits let us build the dummy
+		// steps without depending on a particular invoice's expiry or minimum payment amount.
+		let (dummies, _) = DummyTlvs::new_dummy_tail_from_receive_constraints(
+			router::DEFAULT_PAYMENT_DUMMY_HOPS,
+			PaymentConstraints { max_cltv_expiry: 0, htlc_minimum_msat: 1 },
+			recipient.keys_manager.get_receive_auth_key(),
+			introduction_id,
+		)
+		.unwrap();
+		relay_policies.extend(dummies.iter().map(|dummy| dummy.payment_relay));
+		Self {
+			relay_policies,
+			real_hop_count,
+			payer_is_introduction_node: introduction_id == origin.node.get_our_node_id(),
+		}
+	}
+
+	/// Combines the steps' fees into the single base fee and rate advertised for the hidden path.
+	/// Rounding up makes this combined fee sufficient to pay every step, but can leave a small
+	/// amount beyond the requested payment after all fees have been deducted.
+	fn aggregate_fees(&self) -> RoutingFees {
+		let (base, proportional) =
+			compute_aggregated_base_prop_fee(self.relay_policies.iter().map(|relay| RoutingFees {
+				base_msat: relay.fee_base_msat,
+				proportional_millionths: relay.fee_proportional_millionths,
+			}))
+			.unwrap();
+		RoutingFees {
+			base_msat: base.try_into().unwrap(),
+			proportional_millionths: proportional.try_into().unwrap(),
+		}
+	}
+
+	/// Returns the requested payment amount plus all advertised fees for the hidden path.
+	pub fn inbound_amount(&self, amount_msat: u64) -> u64 {
+		amount_msat + compute_fees(amount_msat, self.aggregate_fees()).unwrap()
+	}
+
+	/// Returns `(amount reported as received, extra amount retained by the recipient)`.
+	///
+	/// `amount_msat` is the original requested amount. The second value is the amount entering
+	/// the recipient minus that request. It includes dummy-step fees and any rounding overpayment.
+	/// Payer fee checks need this value because forwarding events only report fees kept by the
+	/// other nodes along the route.
+	pub fn amounts(&self, amount_msat: u64) -> (u64, u64) {
+		self.amounts_from_inbound(self.inbound_amount(amount_msat), amount_msat)
+	}
+
+	/// Calculates expectations for one part of a payment split across several paths (MPP).
+	///
+	/// The router chooses each part's size. Read the amount entering the introduction node from
+	/// the supplied payment message (HTLC), then work backward through the advertised fee to
+	/// find the part's requested amount.
+	/// Returns `(received amount, recipient excess, requested part amount)`.
+	///
+	/// Callers must check that the requested parts add up to the original payment amount.
+	/// Otherwise, an overcharge could be accepted as a larger payment part.
+	pub fn amounts_for_htlc(&self, event: &MessageSendEvent) -> (u64, u64, u64) {
+		let inbound = match event {
+			MessageSendEvent::UpdateHTLCs { updates, .. } => {
+				updates.update_add_htlcs[0].amount_msat
+			},
+			_ => panic!("Expected HTLC update"),
+		};
+		let fees = self.aggregate_fees();
+		let after_base = inbound.checked_sub(fees.base_msat as u64).unwrap() as u128;
+		// After the fixed fee is removed, the remainder must cover the payment part and its
+		// rate-based fee. Fees round down to whole msat, so choose the largest part whose
+		// amount plus fee still fits within that remainder.
+		let amount = u64::try_from(
+			((after_base + 1) * 1_000_000 - 1) / (1_000_000 + fees.proportional_millionths as u128),
+		)
+		.unwrap();
+		assert!(amount > 0, "MPP parts must carry a non-zero payment amount");
+		assert_eq!(inbound, self.inbound_amount(amount));
+		let (received, recipient_excess) = self.amounts_from_inbound(inbound, amount);
+		(received, recipient_excess, amount)
+	}
+
+	/// Deducts the real forwarding fee and then the dummy-step fees to predict the received amount.
+	fn amounts_from_inbound(&self, inbound: u64, requested: u64) -> (u64, u64) {
+		// No other node deducts an introduction fee when the recipient starts the hidden path
+		// or the payer is already its introduction node. In the latter case, the advertised
+		// introduction fee stays in the amount sent to the recipient.
+		let recipient_inbound = if self.real_hop_count == 0 || self.payer_is_introduction_node {
+			inbound
+		} else {
+			amt_to_forward_msat(inbound, &self.relay_policies[0]).unwrap()
+		};
+		let received = self
+			.relay_policies
+			.iter()
+			.skip(self.real_hop_count)
+			.fold(recipient_inbound, |amount, relay| amt_to_forward_msat(amount, relay).unwrap());
+		(received, recipient_inbound - requested)
+	}
+}
+
 pub struct PassAlongPathArgs<'a, 'b, 'c, 'd> {
 	pub origin_node: &'a Node<'b, 'c, 'd>,
 	pub expected_path: &'a [&'a Node<'b, 'c, 'd>],
-	pub dummy_tlvs: Vec<DummyTlvs>,
+	pub dummy_hops: usize,
 	pub recv_value: u64,
 	pub payment_hash: PaymentHash,
 	pub payment_secret: Option<PaymentSecret>,
@@ -3776,7 +3938,7 @@ impl<'a, 'b, 'c, 'd> PassAlongPathArgs<'a, 'b, 'c, 'd> {
 		Self {
 			origin_node,
 			expected_path,
-			dummy_tlvs: vec![],
+			dummy_hops: 0,
 			recv_value,
 			payment_hash,
 			payment_secret: None,
@@ -3825,8 +3987,28 @@ impl<'a, 'b, 'c, 'd> PassAlongPathArgs<'a, 'b, 'c, 'd> {
 		self.expected_failure = Some(failure);
 		self
 	}
-	pub fn with_dummy_tlvs(mut self, dummy_tlvs: &[DummyTlvs]) -> Self {
-		self.dummy_tlvs = dummy_tlvs.to_vec();
+	/// Processes the specified number of dummy layers before checking the receiving event.
+	pub fn with_dummy_hops(mut self, dummy_hops: usize) -> Self {
+		self.dummy_hops = dummy_hops;
+		self
+	}
+	/// Sets the expected received amount for a single payment through `introduction`.
+	///
+	/// Treats the receive value supplied to `new` as the original requested amount, then replaces
+	/// it with what the recipient should report after fee deductions and rounding. Also sets the
+	/// number of dummy steps that must be processed for a `DefaultRouter` path.
+	///
+	/// For a split payment, calculate and add the receipts from all parts first, then pass that
+	/// total to `new` and set the dummy count with `with_dummy_hops`.
+	pub fn with_default_blinded_payment(mut self, introduction: &Node) -> Self {
+		self.recv_value = BlindedPaymentExpectations::new(
+			self.origin_node,
+			self.expected_path.last().unwrap(),
+			introduction,
+		)
+		.amounts(self.recv_value)
+		.0;
+		self.dummy_hops = router::DEFAULT_PAYMENT_DUMMY_HOPS;
 		self
 	}
 	pub fn with_payment_claimable_cltv(mut self, cltv: u32) -> Self {
@@ -3839,7 +4021,7 @@ pub fn do_pass_along_path<'a, 'b, 'c>(args: PassAlongPathArgs) -> Option<Event> 
 	let PassAlongPathArgs {
 		origin_node,
 		expected_path,
-		dummy_tlvs,
+		dummy_hops,
 		recv_value,
 		payment_hash: our_payment_hash,
 		payment_secret: our_payment_secret,
@@ -3879,7 +4061,7 @@ pub fn do_pass_along_path<'a, 'b, 'c>(args: PassAlongPathArgs) -> Option<Event> 
 			// At the final hop, the incoming packet contains N dummy-hop layers
 			// before the real HTLC. Each call to `process_pending_htlc_forwards`
 			// strips exactly one dummy layer, so we call it N times.
-			for _ in 0..dummy_tlvs.len() {
+			for _ in 0..dummy_hops {
 				assert!(node.node.needs_pending_htlc_processing());
 				node.node.process_pending_htlc_forwards();
 			}
@@ -4177,6 +4359,28 @@ impl<'a, 'b, 'c, 'd> ClaimAlongRouteArgs<'a, 'b, 'c, 'd> {
 	}
 	pub fn with_expected_extra_total_fees_msat(mut self, extra_total_fees: u64) -> Self {
 		self.expected_extra_total_fees_msat = extra_total_fees;
+		self
+	}
+	/// Adds fees retained by the recipient to the payer's expected total fee.
+	///
+	/// Forwarding events account for fees kept by other nodes. Dummy-step fees and rounding
+	/// overpayments stay with the recipient, so they must be included separately in the payer's
+	/// fee check. `amount_msat` is the original requested amount, and `introduction` identifies
+	/// which fee rules to use.
+	///
+	/// This helper accepts one payment path. For split payments, calculate each part's recipient
+	/// excess separately and add those values before setting the expected total fee.
+	pub fn with_default_blinded_payment_fees(
+		mut self, amount_msat: u64, introduction: &Node,
+	) -> Self {
+		assert_eq!(self.expected_paths.len(), 1);
+		self.expected_extra_total_fees_msat = BlindedPaymentExpectations::new(
+			self.origin_node,
+			self.expected_paths[0].last().unwrap(),
+			introduction,
+		)
+		.amounts(amount_msat)
+		.1;
 		self
 	}
 	pub fn with_expected_min_htlc_overpay(mut self, extra_fees: Vec<u32>) -> Self {
