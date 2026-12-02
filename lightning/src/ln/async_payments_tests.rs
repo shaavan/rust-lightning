@@ -1456,7 +1456,7 @@ fn async_receive_mpp() {
 	// Check the advertised fees against fixed values so an overcharge cannot become
 	// the expected fee merely because it appears in the outgoing payment.
 	assert_eq!(static_invoice.payment_paths().len(), 2);
-	for (node, expected_fees) in [(&nodes[1], (1_000, 5)), (&nodes[2], (1_000, 5))] {
+	for (node, expected_fees) in [(&nodes[1], (3_001, 111)), (&nodes[2], (4_002, 113))] {
 		let introduction = IntroductionNode::NodeId(node.node.get_our_node_id());
 		let path = static_invoice
 			.payment_paths()
@@ -3252,7 +3252,7 @@ fn held_htlc_timeout() {
 			+ TEST_FINAL_CLTV
 			+ HTLC_FAIL_BACK_BUFFER
 			+ LATENCY_GRACE_PERIOD_BLOCKS
-			// Account for the largest randomly selected dummy-hop CLTV delta.
+			// Account for the largest derived dummy-hop CLTV delta.
 			+ DEFAULT_PAYMENT_DUMMY_HOPS as u32 * 144,
 	);
 	sender_lsp.node.process_pending_htlc_forwards();
@@ -3512,7 +3512,7 @@ fn async_payment_mpp() {
 	// Check the advertised fees against fixed values so an overcharge cannot become
 	// the expected fee merely because it appears in the outgoing payment.
 	assert_eq!(static_invoice.payment_paths().len(), 2);
-	for (node, expected_fees) in [(&nodes[1], (1_000, 5)), (&nodes[2], (1_000, 5))] {
+	for (node, expected_fees) in [(&nodes[1], (3_001, 111)), (&nodes[2], (4_002, 113))] {
 		let introduction = IntroductionNode::NodeId(node.node.get_our_node_id());
 		let path = static_invoice
 			.payment_paths()
