@@ -11,7 +11,7 @@
 //! nodes for functional tests.
 
 use crate::blinded_path::payment::{
-	BlindedPaymentPath, DummyTlvs, ForwardNode, PaymentContext, ReceiveTlvs, TrampolineForwardTlvs,
+	BlindedPaymentPath, ForwardNode, PaymentContext, ReceiveTlvs, TrampolineForwardTlvs,
 };
 use crate::chain::channelmonitor::{ChannelMonitor, MonitorEvent, HTLC_FAIL_BACK_BUFFER};
 use crate::chain::transaction::OutPoint;
@@ -3753,7 +3753,7 @@ pub fn fail_payment_along_path<'a, 'b, 'c>(expected_path: &[&Node<'a, 'b, 'c>]) 
 pub struct PassAlongPathArgs<'a, 'b, 'c, 'd> {
 	pub origin_node: &'a Node<'b, 'c, 'd>,
 	pub expected_path: &'a [&'a Node<'b, 'c, 'd>],
-	pub dummy_tlvs: Vec<DummyTlvs>,
+	pub dummy_hops: usize,
 	pub recv_value: u64,
 	pub payment_hash: PaymentHash,
 	pub payment_secret: Option<PaymentSecret>,
@@ -3776,7 +3776,7 @@ impl<'a, 'b, 'c, 'd> PassAlongPathArgs<'a, 'b, 'c, 'd> {
 		Self {
 			origin_node,
 			expected_path,
-			dummy_tlvs: vec![],
+			dummy_hops: 0,
 			recv_value,
 			payment_hash,
 			payment_secret: None,
@@ -3825,8 +3825,9 @@ impl<'a, 'b, 'c, 'd> PassAlongPathArgs<'a, 'b, 'c, 'd> {
 		self.expected_failure = Some(failure);
 		self
 	}
-	pub fn with_dummy_tlvs(mut self, dummy_tlvs: &[DummyTlvs]) -> Self {
-		self.dummy_tlvs = dummy_tlvs.to_vec();
+	/// Processes the specified number of dummy layers before checking the receiving event.
+	pub fn with_dummy_hops(mut self, dummy_hops: usize) -> Self {
+		self.dummy_hops = dummy_hops;
 		self
 	}
 	pub fn with_payment_claimable_cltv(mut self, cltv: u32) -> Self {
@@ -3839,7 +3840,7 @@ pub fn do_pass_along_path<'a, 'b, 'c>(args: PassAlongPathArgs) -> Option<Event> 
 	let PassAlongPathArgs {
 		origin_node,
 		expected_path,
-		dummy_tlvs,
+		dummy_hops,
 		recv_value,
 		payment_hash: our_payment_hash,
 		payment_secret: our_payment_secret,
@@ -3879,7 +3880,7 @@ pub fn do_pass_along_path<'a, 'b, 'c>(args: PassAlongPathArgs) -> Option<Event> 
 			// At the final hop, the incoming packet contains N dummy-hop layers
 			// before the real HTLC. Each call to `process_pending_htlc_forwards`
 			// strips exactly one dummy layer, so we call it N times.
-			for _ in 0..dummy_tlvs.len() {
+			for _ in 0..dummy_hops {
 				assert!(node.node.needs_pending_htlc_processing());
 				node.node.process_pending_htlc_forwards();
 			}

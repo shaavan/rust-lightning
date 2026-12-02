@@ -342,7 +342,7 @@ fn one_hop_blinded_path_with_dummy_hops() {
 
 	let path = &[&nodes[1]];
 	let args = PassAlongPathArgs::new(&nodes[0], path, amt_msat, payment_hash, ev)
-		.with_dummy_tlvs(&dummy_tlvs)
+		.with_dummy_hops(dummy_tlvs.len())
 		.with_payment_secret(payment_secret);
 
 	do_pass_along_path(args);
