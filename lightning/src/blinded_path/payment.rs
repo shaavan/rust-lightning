@@ -11,11 +11,8 @@
 
 use alloc::collections::BTreeMap;
 
-#[cfg(not(any(test, feature = "_externalize_tests")))]
 use bitcoin::hashes::hmac::{Hmac, HmacEngine};
-#[cfg(not(any(test, feature = "_externalize_tests")))]
 use bitcoin::hashes::sha256::Hash as Sha256;
-#[cfg(not(any(test, feature = "_externalize_tests")))]
 use bitcoin::hashes::{Hash, HashEngine};
 use bitcoin::secp256k1::ecdh::SharedSecret;
 use bitcoin::secp256k1::{self, PublicKey, Secp256k1, SecretKey};
@@ -460,13 +457,10 @@ impl ForwardTlvsInfo for TrampolineForwardTlvs {
 	}
 }
 
-#[cfg(not(any(test, feature = "_externalize_tests")))]
 /// Common CLTV expiry deltas eligible for dummy-hop relay policies.
 const DUMMY_CLTV_EXPIRY_DELTAS: &[u16] = &[40, 80, 144];
-#[cfg(not(any(test, feature = "_externalize_tests")))]
 /// Common proportional fees eligible for dummy-hop relay policies.
 const DUMMY_FEE_PROPORTIONAL_MILLIONTHS: &[u32] = &[0, 1, 10, 100];
-#[cfg(not(any(test, feature = "_externalize_tests")))]
 /// Common base fees eligible for dummy-hop relay policies.
 const DUMMY_FEE_BASE_MSATS: &[u32] = &[0, 1_000];
 
@@ -517,9 +511,6 @@ impl DummyTlvs {
 		num_hops: usize, receive_constraints: PaymentConstraints,
 		local_node_receive_key: ReceiveAuthKey, introduction_node_id: PublicKey,
 	) -> Result<(Vec<Self>, PaymentConstraints), ()> {
-		#[cfg(any(test, feature = "_externalize_tests"))]
-		let _ = (local_node_receive_key, introduction_node_id);
-
 		let mut dummy_tlvs = Vec::with_capacity(num_hops);
 		let mut last_payment_constraints = receive_constraints;
 		// With stable real forwarding policies, independently changing dummy fees and CLTV deltas
@@ -527,13 +518,8 @@ impl DummyTlvs {
 		// Deriving each policy from the same secret and introduction identity prevents those fresh
 		// samples while giving each dummy hop its own selection through its position.
 		for hop_idx in 0..num_hops {
-			#[cfg(any(test, feature = "_externalize_tests"))]
-			let payment_relay = {
-				let _ = hop_idx;
-				Self::default_relay()
-			};
-			#[cfg(not(any(test, feature = "_externalize_tests")))]
-			let payment_relay = Self::derived_relay(local_node_receive_key, introduction_node_id, hop_idx);
+			let payment_relay =
+				Self::derived_relay(local_node_receive_key, introduction_node_id, hop_idx);
 
 			let payment_constraints =
 				Self::derive_payment_constraints(&payment_relay, last_payment_constraints)?;
@@ -566,18 +552,11 @@ impl DummyTlvs {
 		})
 	}
 
-	#[cfg(any(test, feature = "_externalize_tests"))]
-	/// Returns deterministic dummy-hop relay parameters for tests that require fixed fees and CLTV.
-	fn default_relay() -> PaymentRelay {
-		PaymentRelay { cltv_expiry_delta: 40, fee_proportional_millionths: 1, fee_base_msat: 0 }
-	}
-
 	/// Derives stable dummy-hop relay parameters from common, reasonably low network policies.
 	///
 	/// The secret key prevents payers from computing dummy policies from the public introduction
 	/// node id. Including the hop's position gives each dummy its own selection while keeping it
 	/// consistent across paths through the same introduction node.
-	#[cfg(not(any(test, feature = "_externalize_tests")))]
 	fn derived_relay(
 		local_node_receive_key: ReceiveAuthKey, introduction_node_id: PublicKey, hop_idx: usize,
 	) -> PaymentRelay {
@@ -604,10 +583,13 @@ impl DummyTlvs {
 impl Default for DummyTlvs {
 	/// Returns deterministic dummy-hop TLVs for tests that require fixed relay parameters.
 	fn default() -> Self {
-		// Keep a complete deterministic TLV value for existing tests. Production path construction
-		// derives meaningful constraints once the downstream receive constraints are known.
+		// Tests that construct dummy hops directly can use fixed relay policies and constraints.
 		Self::new(
-			Self::default_relay(),
+			PaymentRelay {
+				cltv_expiry_delta: 40,
+				fee_proportional_millionths: 1,
+				fee_base_msat: 0,
+			},
 			PaymentConstraints { max_cltv_expiry: u32::MAX, htlc_minimum_msat: 0 },
 		)
 	}
