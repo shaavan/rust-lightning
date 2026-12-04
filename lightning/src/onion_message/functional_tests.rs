@@ -21,7 +21,7 @@ use super::messenger::{
 	OnionMessagePath, OnionMessenger, Responder, ResponseInstruction, SendError, SendSuccess,
 };
 use super::offers::{OffersMessage, OffersMessageHandler};
-use super::packet::{OnionMessageContents, Packet};
+use super::packet::{OnionMessageContents, PacketV1};
 use crate::blinded_path::message::{
 	AsyncPaymentsContext, BlindedMessagePath, DNSResolverContext, MessageContext,
 	MessageForwardNode, NextMessageHop, OffersContext, MESSAGE_PADDING_ROUND_OFF,
@@ -388,7 +388,7 @@ fn create_nodes_using_cfgs(cfgs: Vec<MessengerCfg>) -> Vec<MessengerNode> {
 
 fn connect_peers(node_a: &MessengerNode, node_b: &MessengerNode) {
 	let mut features = InitFeatures::empty();
-	features.set_onion_messages_optional();
+	features.set_onion_messages_v1_optional();
 	let init_msg = msgs::Init { features, networks: None, remote_network_address: None };
 	node_a.messenger.peer_connected(node_b.node_id, &init_msg.clone(), true).unwrap();
 	node_b.messenger.peer_connected(node_a.node_id, &init_msg.clone(), false).unwrap();
@@ -636,7 +636,7 @@ fn async_response_with_reply_path_succeeds() {
 	bob.custom_message_handler.expect_message(TestCustomMessage::Pong);
 	pass_along_path(&nodes);
 
-	// Bob responds back to Alice using the reply_path she included with the OnionMessage.
+	// Bob responds back to Alice using the reply_path she included with the OnionMessageV1.
 	// Set Alice's expectation and reverse the path for the response.
 	alice.custom_message_handler.expect_message(TestCustomMessage::Ping);
 	nodes.reverse();
@@ -1032,7 +1032,7 @@ fn peer_buffer_full() {
 #[test]
 fn many_hops() {
 	// Check we can send over a route with many hops. This will exercise our logic for onion messages
-	// of size [`crate::onion_message::packet::BIG_PACKET_HOP_DATA_LEN`].
+	// of size [`crate::onion_message::packet::V1_BIG_PACKET_HOP_DATA_LEN`].
 	let num_nodes: usize = 25;
 	let nodes = create_nodes(num_nodes as u8);
 	let test_msg = TestCustomMessage::Pong;
@@ -1390,14 +1390,14 @@ fn spec_test_vector() {
 	let sender_to_alice_packet_bytes_len = sender_to_alice_packet_bytes.len() as u64;
 	let mut reader = io::Cursor::new(sender_to_alice_packet_bytes);
 	let mut packet_reader = FixedLengthReader::new(&mut reader, sender_to_alice_packet_bytes_len);
-	let sender_to_alice_packet: Packet =
-		<Packet as LengthReadable>::read_from_fixed_length_buffer(&mut packet_reader).unwrap();
+	let sender_to_alice_packet: PacketV1 =
+		<PacketV1 as LengthReadable>::read_from_fixed_length_buffer(&mut packet_reader).unwrap();
 	let secp_ctx = Secp256k1::new();
 
 	let blinding_key_hex = "6363636363636363636363636363636363636363636363636363636363636363";
 	let blinding_key =
 		SecretKey::from_slice(&<Vec<u8>>::from_hex(blinding_key_hex).unwrap()).unwrap();
-	let sender_to_alice_om = msgs::OnionMessage {
+	let sender_to_alice_om = msgs::OnionMessageV1 {
 		blinding_point: PublicKey::from_secret_key(&secp_ctx, &blinding_key),
 		onion_routing_packet: sender_to_alice_packet,
 	};

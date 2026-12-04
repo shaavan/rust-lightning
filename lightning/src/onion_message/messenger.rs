@@ -21,8 +21,8 @@ use super::offers::{OffersMessage, OffersMessageHandler};
 use super::packet::OnionMessageContents;
 use super::packet::ParsedOnionMessageContents;
 use super::packet::{
-	ForwardControlTlvs, Packet, Payload, ReceiveControlTlvs, BIG_PACKET_HOP_DATA_LEN,
-	SMALL_PACKET_HOP_DATA_LEN,
+	ForwardControlTlvsV1, PacketV1, PayloadV1, ReceiveControlTlvsV1, V1_BIG_PACKET_HOP_DATA_LEN,
+	V1_SMALL_PACKET_HOP_DATA_LEN,
 };
 use crate::blinded_path::message::{
 	AsyncPaymentsContext, BlindedMessagePath, DNSResolverContext, ForwardTlvs, MessageContext,
@@ -32,7 +32,7 @@ use crate::blinded_path::utils;
 use crate::blinded_path::{IntroductionNode, NodeIdLookUp};
 use crate::events::{Event, EventHandler, EventsProvider, ReplayEvent};
 use crate::ln::msgs::{
-	self, BaseMessageHandler, MessageSendEvent, OnionMessage, OnionMessageHandler, SocketAddress,
+	self, BaseMessageHandler, MessageSendEvent, OnionMessageHandler, OnionMessageV1, SocketAddress,
 };
 use crate::ln::onion_utils;
 use crate::routing::gossip::{NetworkGraph, NodeId, ReadOnlyNetworkGraph};
@@ -125,7 +125,7 @@ impl<
 	}
 }
 
-/// A sender, receiver and forwarder of [`OnionMessage`]s.
+/// A sender, receiver and forwarder of [`OnionMessageV1`]s.
 ///
 /// # Handling Messages
 ///
@@ -137,7 +137,7 @@ impl<
 ///
 /// # Sending Messages
 ///
-/// [`OnionMessage`]s are sent initially using [`OnionMessenger::send_onion_message`]. When handling
+/// [`OnionMessageV1`]s are sent initially using [`OnionMessenger::send_onion_message`]. When handling
 /// a message, the matched handler may return a response message which `OnionMessenger` will send
 /// on its behalf.
 ///
@@ -165,7 +165,7 @@ impl<
 /// # }
 /// # struct FakeMessageRouter {}
 /// # impl MessageRouter for FakeMessageRouter {
-/// #     fn find_path(&self, sender: PublicKey, peers: Vec<PublicKey>, destination: Destination) -> Result<OnionMessagePath, ()> {
+/// #     fn find_path_v1(&self, sender: PublicKey, peers: Vec<PublicKey>, destination: Destination) -> Result<OnionMessagePath, ()> {
 /// #         let secp_ctx = Secp256k1::new();
 /// #         let node_secret = SecretKey::from_slice(&<Vec<u8>>::from_hex("0101010101010101010101010101010101010101010101010101010101010101").unwrap()[..]).unwrap();
 /// #         let hop_node_id1 = PublicKey::from_secret_key(&secp_ctx, &node_secret);
@@ -282,14 +282,14 @@ pub struct OnionMessenger<
 	event_notifier: Notifier,
 }
 
-/// [`OnionMessage`]s buffered to be sent.
+/// [`OnionMessageV1`]s buffered to be sent.
 enum OnionMessageRecipient {
 	/// Messages for a node connected as a peer.
-	ConnectedPeer(VecDeque<OnionMessage>),
+	ConnectedPeer(VecDeque<OnionMessageV1>),
 
 	/// Messages for a node that is not yet connected, which are dropped after [`MAX_TIMER_TICKS`]
 	/// and tracked here.
-	PendingConnection(VecDeque<OnionMessage>, Option<Vec<SocketAddress>>, usize),
+	PendingConnection(VecDeque<OnionMessageV1>, Option<Vec<SocketAddress>>, usize),
 }
 
 impl OnionMessageRecipient {
@@ -297,14 +297,14 @@ impl OnionMessageRecipient {
 		Self::PendingConnection(VecDeque::new(), Some(addresses), 0)
 	}
 
-	fn pending_messages(&self) -> &VecDeque<OnionMessage> {
+	fn pending_messages(&self) -> &VecDeque<OnionMessageV1> {
 		match self {
 			OnionMessageRecipient::ConnectedPeer(pending_messages) => pending_messages,
 			OnionMessageRecipient::PendingConnection(pending_messages, _, _) => pending_messages,
 		}
 	}
 
-	fn enqueue_message(&mut self, message: OnionMessage) {
+	fn enqueue_message(&mut self, message: OnionMessageV1) {
 		let pending_messages = match self {
 			OnionMessageRecipient::ConnectedPeer(pending_messages) => pending_messages,
 			OnionMessageRecipient::PendingConnection(pending_messages, _, _) => pending_messages,
@@ -313,7 +313,7 @@ impl OnionMessageRecipient {
 		pending_messages.push_back(message);
 	}
 
-	fn dequeue_message(&mut self) -> Option<OnionMessage> {
+	fn dequeue_message(&mut self) -> Option<OnionMessageV1> {
 		let pending_messages = match self {
 			OnionMessageRecipient::ConnectedPeer(pending_messages) => pending_messages,
 			OnionMessageRecipient::PendingConnection(pending_messages, _, _) => {
@@ -326,7 +326,7 @@ impl OnionMessageRecipient {
 	}
 
 	#[cfg(test)]
-	fn release_pending_messages(&mut self) -> VecDeque<OnionMessage> {
+	fn release_pending_messages(&mut self) -> VecDeque<OnionMessageV1> {
 		let pending_messages = match self {
 			OnionMessageRecipient::ConnectedPeer(pending_messages) => pending_messages,
 			OnionMessageRecipient::PendingConnection(pending_messages, _, _) => pending_messages,
@@ -461,10 +461,10 @@ pub enum MessageSendInstructions {
 	},
 }
 
-/// A trait defining behavior for routing an [`OnionMessage`].
+/// A trait defining behavior for routing an [`OnionMessageV1`].
 pub trait MessageRouter {
-	/// Returns a route for sending an [`OnionMessage`] to the given [`Destination`].
-	fn find_path(
+	/// Returns a route for sending an [`OnionMessageV1`] to the given [`Destination`].
+	fn find_path_v1(
 		&self, sender: PublicKey, peers: Vec<PublicKey>, destination: Destination,
 	) -> Result<OnionMessagePath, ()>;
 
@@ -482,10 +482,10 @@ pub trait MessageRouter {
 }
 
 impl<T: MessageRouter + ?Sized, R: Deref<Target = T>> MessageRouter for R {
-	fn find_path(
+	fn find_path_v1(
 		&self, sender: PublicKey, peers: Vec<PublicKey>, destination: Destination,
 	) -> Result<OnionMessagePath, ()> {
-		self.deref().find_path(sender, peers, destination)
+		self.deref().find_path_v1(sender, peers, destination)
 	}
 
 	fn create_blinded_paths<S: secp256k1::Signing + secp256k1::Verification>(
@@ -659,7 +659,7 @@ impl<G: Deref<Target = NetworkGraph<L>>, L: Logger, ES: EntropySource>
 		Ok(paths)
 	}
 
-	pub(crate) fn find_path(
+	pub(crate) fn find_path_v1(
 		network_graph: &G, sender: PublicKey, peers: Vec<PublicKey>, mut destination: Destination,
 	) -> Result<OnionMessagePath, ()> {
 		let network_graph = network_graph.deref().read_only();
@@ -686,7 +686,7 @@ impl<G: Deref<Target = NetworkGraph<L>>, L: Logger, ES: EntropySource>
 
 			match node_details {
 				Some((features, addresses))
-					if features.supports_onion_messages() && addresses.len() > 0 =>
+					if features.supports_onion_messages_v1() && addresses.len() > 0 =>
 				{
 					Ok(OnionMessagePath {
 						intermediate_nodes: vec![],
@@ -712,10 +712,10 @@ impl<G: Deref<Target = NetworkGraph<L>>, L: Logger, ES: EntropySource>
 impl<G: Deref<Target = NetworkGraph<L>>, L: Logger, ES: EntropySource> MessageRouter
 	for DefaultMessageRouter<G, L, ES>
 {
-	fn find_path(
+	fn find_path_v1(
 		&self, sender: PublicKey, peers: Vec<PublicKey>, destination: Destination,
 	) -> Result<OnionMessagePath, ()> {
-		Self::find_path(&self.network_graph, sender, peers, destination)
+		Self::find_path_v1(&self.network_graph, sender, peers, destination)
 	}
 
 	fn create_blinded_paths<T: secp256k1::Signing + secp256k1::Verification>(
@@ -769,10 +769,15 @@ impl<G: Deref<Target = NetworkGraph<L>>, L: Logger, ES: EntropySource>
 impl<G: Deref<Target = NetworkGraph<L>>, L: Logger, ES: EntropySource> MessageRouter
 	for NodeIdMessageRouter<G, L, ES>
 {
-	fn find_path(
+	fn find_path_v1(
 		&self, sender: PublicKey, peers: Vec<PublicKey>, destination: Destination,
 	) -> Result<OnionMessagePath, ()> {
-		DefaultMessageRouter::<G, L, ES>::find_path(&self.network_graph, sender, peers, destination)
+		DefaultMessageRouter::<G, L, ES>::find_path_v1(
+			&self.network_graph,
+			sender,
+			peers,
+			destination,
+		)
 	}
 
 	fn create_blinded_paths<T: secp256k1::Signing + secp256k1::Verification>(
@@ -814,7 +819,7 @@ impl<G: Deref<Target = NetworkGraph<L>>, L: Logger, ES: EntropySource> MessageRo
 pub struct NullMessageRouter {}
 
 impl MessageRouter for NullMessageRouter {
-	fn find_path(
+	fn find_path_v1(
 		&self, _sender: PublicKey, _peers: Vec<PublicKey>, _destination: Destination,
 	) -> Result<OnionMessagePath, ()> {
 		Err(())
@@ -828,7 +833,7 @@ impl MessageRouter for NullMessageRouter {
 	}
 }
 
-/// A path for sending an [`OnionMessage`].
+/// A path for sending an [`OnionMessageV1`].
 #[derive(Clone)]
 pub struct OnionMessagePath {
 	/// Nodes on the path between the sender and the destination.
@@ -1012,7 +1017,7 @@ impl<T: CustomOnionMessageHandler + ?Sized, C: Deref<Target = T>> CustomOnionMes
 #[derive(Clone, Debug)]
 pub enum PeeledOnion<T: OnionMessageContents> {
 	/// Forwarded onion, with the next node id and a new onion
-	Forward(NextMessageHop, OnionMessage),
+	Forward(NextMessageHop, OnionMessageV1),
 	/// Received offers onion message, with decrypted contents, context, and reply path
 	Offers(OffersMessage, Option<OffersContext>, Option<BlindedMessagePath>),
 	/// Received async payments onion message, with decrypted contents, context, and reply path
@@ -1023,13 +1028,13 @@ pub enum PeeledOnion<T: OnionMessageContents> {
 	Custom(T, Option<Vec<u8>>, Option<BlindedMessagePath>),
 }
 
-/// Creates an [`OnionMessage`] with the given `contents` for sending to the destination of
+/// Creates an [`OnionMessageV1`] with the given `contents` for sending to the destination of
 /// `path`, first calling [`Destination::resolve`] on `path.destination` with the given
 /// [`ReadOnlyNetworkGraph`].
 ///
 /// Returns the node id of the peer to send the message to, the message itself, and any addresses
 /// needed to connect to the first node.
-pub fn create_onion_message_resolving_destination<
+pub fn create_onion_message_v1_resolving_destination<
 	ES: EntropySource,
 	NS: NodeSigner,
 	NL: NodeIdLookUp,
@@ -1038,9 +1043,9 @@ pub fn create_onion_message_resolving_destination<
 	entropy_source: &ES, node_signer: &NS, node_id_lookup: &NL,
 	network_graph: &ReadOnlyNetworkGraph, secp_ctx: &Secp256k1<secp256k1::All>,
 	mut path: OnionMessagePath, contents: T, reply_path: Option<BlindedMessagePath>,
-) -> Result<(PublicKey, OnionMessage, Vec<SocketAddress>), SendError> {
+) -> Result<(PublicKey, OnionMessageV1, Vec<SocketAddress>), SendError> {
 	path.destination.resolve(network_graph);
-	create_onion_message(
+	create_onion_message_v1(
 		entropy_source,
 		node_signer,
 		node_id_lookup,
@@ -1051,7 +1056,7 @@ pub fn create_onion_message_resolving_destination<
 	)
 }
 
-/// Creates an [`OnionMessage`] with the given `contents` for sending to the destination of
+/// Creates an [`OnionMessageV1`] with the given `contents` for sending to the destination of
 /// `path`.
 ///
 /// Returns the node id of the peer to send the message to, the message itself, and any addresses
@@ -1060,9 +1065,9 @@ pub fn create_onion_message_resolving_destination<
 /// Returns [`SendError::UnresolvedIntroductionNode`] if:
 /// - `destination` contains a blinded path with an [`IntroductionNode::DirectedShortChannelId`],
 /// - unless it can be resolved by [`NodeIdLookUp::next_node_id`].
-/// Use [`create_onion_message_resolving_destination`] instead to resolve the introduction node
+/// Use [`create_onion_message_v1_resolving_destination`] instead to resolve the introduction node
 /// first with a [`ReadOnlyNetworkGraph`].
-pub fn create_onion_message<
+pub fn create_onion_message_v1<
 	ES: EntropySource,
 	NS: NodeSigner,
 	NL: NodeIdLookUp,
@@ -1071,7 +1076,7 @@ pub fn create_onion_message<
 	entropy_source: &ES, node_signer: &NS, node_id_lookup: &NL,
 	secp_ctx: &Secp256k1<secp256k1::All>, path: OnionMessagePath, contents: T,
 	reply_path: Option<BlindedMessagePath>,
-) -> Result<(PublicKey, OnionMessage, Vec<SocketAddress>), SendError> {
+) -> Result<(PublicKey, OnionMessageV1, Vec<SocketAddress>), SendError> {
 	let OnionMessagePath { intermediate_nodes, mut destination, first_node_addresses } = path;
 	if let Destination::BlindedPath(ref path) = destination {
 		if path.blinded_hops().is_empty() {
@@ -1122,7 +1127,7 @@ pub fn create_onion_message<
 			},
 		}
 	};
-	let (packet_payloads, packet_keys) = packet_payloads_and_keys(
+	let (packet_payloads, packet_keys) = packet_payloads_and_keys_v1(
 		&secp_ctx,
 		intermediate_nodes,
 		destination,
@@ -1133,19 +1138,19 @@ pub fn create_onion_message<
 
 	let prng_seed = entropy_source.get_secure_random_bytes();
 	let onion_routing_packet =
-		construct_onion_message_packet(packet_payloads, packet_keys, prng_seed)
+		construct_onion_message_packet_v1(packet_payloads, packet_keys, prng_seed)
 			.map_err(|()| SendError::TooBigPacket)?;
 
-	let message = OnionMessage { blinding_point, onion_routing_packet };
+	let message = OnionMessageV1 { blinding_point, onion_routing_packet };
 	Ok((first_node_id, message, first_node_addresses))
 }
 
-/// Decode one layer of an incoming [`OnionMessage`].
+/// Decode one layer of an incoming [`OnionMessageV1`].
 ///
 /// Returns either the next layer of the onion for forwarding or the decrypted content for the
 /// receiver.
 pub fn peel_onion_message<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHandler>(
-	msg: &OnionMessage, secp_ctx: &Secp256k1<secp256k1::All>, node_signer: NS, logger: L,
+	msg: &OnionMessageV1, secp_ctx: &Secp256k1<secp256k1::All>, node_signer: NS, logger: L,
 	custom_handler: CMH,
 ) -> Result<PeeledOnion<CMH::CustomMessage>, ()> {
 	let control_tlvs_ss = match node_signer.ecdh(Recipient::Node, &msg.blinding_point, None) {
@@ -1185,7 +1190,7 @@ pub fn peel_onion_message<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHand
 	                                    next_hop_hmac: [u8; 32],
 	                                    new_packet_bytes: Vec<u8>,
 	                                    blinding_point_opt: Option<PublicKey>|
-	 -> Result<OnionMessage, ()> {
+	 -> Result<OnionMessageV1, ()> {
 		let new_pubkey =
 			match onion_utils::next_hop_pubkey(&secp_ctx, packet_pubkey, &onion_decode_ss) {
 				Ok(pk) => pk,
@@ -1194,7 +1199,7 @@ pub fn peel_onion_message<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHand
 					return Err(());
 				},
 			};
-		let outgoing_packet = Packet {
+		let outgoing_packet = PacketV1 {
 			version: 0,
 			public_key: new_pubkey,
 			hop_data: new_packet_bytes,
@@ -1214,14 +1219,14 @@ pub fn peel_onion_message<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHand
 				},
 			},
 		};
-		Ok(OnionMessage { blinding_point, onion_routing_packet: outgoing_packet })
+		Ok(OnionMessageV1 { blinding_point, onion_routing_packet: outgoing_packet })
 	};
 
 	match next_hop {
 		Ok((
-			Payload::Receive {
+			PayloadV1::Receive {
 				message,
-				control_tlvs: ReceiveControlTlvs::Unblinded(ReceiveTlvs { context }),
+				control_tlvs: ReceiveControlTlvsV1::Unblinded(ReceiveTlvs { context }),
 				reply_path,
 				control_tlvs_from_local_node,
 				control_tlvs_from_phantom_participant: _,
@@ -1293,7 +1298,7 @@ pub fn peel_onion_message<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHand
 			},
 		},
 		Ok((
-			Payload::Dummy { control_tlvs_authenticated },
+			PayloadV1::Dummy { control_tlvs_authenticated },
 			Some((next_hop_hmac, new_packet_bytes)),
 		)) => {
 			if !control_tlvs_authenticated {
@@ -1310,7 +1315,7 @@ pub fn peel_onion_message<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHand
 			peel_onion_message(&onion_message, secp_ctx, node_signer, logger, custom_handler)
 		},
 		Ok((
-			Payload::Forward(ForwardControlTlvs::Unblinded(ForwardTlvs {
+			PayloadV1::Forward(ForwardControlTlvsV1::Unblinded(ForwardTlvs {
 				next_hop,
 				next_blinding_override,
 			})),
@@ -1484,7 +1489,7 @@ impl<
 		self.async_payments_handler = async_payments_handler;
 	}
 
-	/// Sends an [`OnionMessage`] based on its [`MessageSendInstructions`].
+	/// Sends an [`OnionMessageV1`] based on its [`MessageSendInstructions`].
 	pub fn send_onion_message<T: OnionMessageContents>(
 		&self, contents: T, instructions: MessageSendInstructions,
 	) -> Result<SendSuccess, SendError> {
@@ -1531,7 +1536,7 @@ impl<
 				destination,
 			}
 		} else {
-			self.find_path(destination).map_err(|e| {
+			self.find_path_v1(destination).map_err(|e| {
 				log_trace!(self.logger, "Failed to find path {}", log_suffix);
 				e
 			})?
@@ -1540,7 +1545,7 @@ impl<
 		let logger = WithContext::from(&self.logger, first_hop, None, None);
 
 		log_trace!(logger, "Constructing onion message {}: {:?}", log_suffix, contents);
-		let (first_node_id, onion_message, addresses) = create_onion_message(
+		let (first_node_id, onion_message, addresses) = create_onion_message_v1(
 			&self.entropy_source,
 			&self.node_signer,
 			&self.node_id_lookup,
@@ -1592,7 +1597,7 @@ impl<
 		result
 	}
 
-	fn find_path(&self, destination: Destination) -> Result<OnionMessagePath, SendError> {
+	fn find_path_v1(&self, destination: Destination) -> Result<OnionMessagePath, SendError> {
 		let sender = self
 			.node_signer
 			.get_node_id(Recipient::Node)
@@ -1608,7 +1613,7 @@ impl<
 			.collect();
 
 		self.message_router
-			.find_path(sender, peers, destination)
+			.find_path_v1(sender, peers, destination)
 			.map_err(|_| SendError::PathNotFound)
 	}
 
@@ -1646,7 +1651,8 @@ impl<
 	}
 
 	fn enqueue_outbound_onion_message(
-		&self, onion_message: OnionMessage, first_node_id: PublicKey, addresses: Vec<SocketAddress>,
+		&self, onion_message: OnionMessageV1, first_node_id: PublicKey,
+		addresses: Vec<SocketAddress>,
 	) -> Result<SendSuccess, SendError> {
 		let mut message_recipients = self.message_recipients.lock().unwrap();
 		if outbound_buffer_full(&first_node_id, &message_recipients) {
@@ -1672,8 +1678,8 @@ impl<
 	}
 
 	fn enqueue_forwarded_onion_message(
-		&self, prev_hop: Option<PublicKey>, next_hop: NextMessageHop, onion_message: OnionMessage,
-		log_suffix: fmt::Arguments,
+		&self, prev_hop: Option<PublicKey>, next_hop: NextMessageHop,
+		onion_message: OnionMessageV1, log_suffix: fmt::Arguments,
 	) -> Result<(), SendError> {
 		let next_node_id = match next_hop {
 			NextMessageHop::NodeId(pubkey) => pubkey,
@@ -1758,12 +1764,12 @@ impl<
 		}
 	}
 
-	/// Forwards an [`OnionMessage`] to `peer_node_id`. Useful if we initialized
+	/// Forwards an [`OnionMessageV1`] to `peer_node_id`. Useful if we initialized
 	/// the [`OnionMessenger`] with [`Self::new_with_offline_peer_interception`]
 	/// and want to forward a previously intercepted onion message to a peer that
 	/// has just come online.
 	pub fn forward_onion_message(
-		&self, message: OnionMessage, peer_node_id: &PublicKey,
+		&self, message: OnionMessageV1, peer_node_id: &PublicKey,
 	) -> Result<(), SendError> {
 		let mut message_recipients = self.message_recipients.lock().unwrap();
 		if outbound_buffer_full(&peer_node_id, &message_recipients) {
@@ -1783,7 +1789,7 @@ impl<
 	pub fn send_onion_message_using_path<T: OnionMessageContents>(
 		&self, path: OnionMessagePath, contents: T, reply_path: Option<BlindedMessagePath>,
 	) -> Result<SendSuccess, SendError> {
-		let (first_node_id, onion_message, addresses) = create_onion_message(
+		let (first_node_id, onion_message, addresses) = create_onion_message_v1(
 			&self.entropy_source,
 			&self.node_signer,
 			&self.node_id_lookup,
@@ -1796,7 +1802,7 @@ impl<
 	}
 
 	pub(crate) fn peel_onion_message(
-		&self, msg: &OnionMessage,
+		&self, msg: &OnionMessageV1,
 	) -> Result<PeeledOnion<CMH::CustomMessage>, ()> {
 		peel_onion_message(
 			msg,
@@ -1807,10 +1813,10 @@ impl<
 		)
 	}
 
-	/// Handles the response to an [`OnionMessage`] based on its [`ResponseInstruction`],
+	/// Handles the response to an [`OnionMessageV1`] based on its [`ResponseInstruction`],
 	/// enqueueing any response for sending.
 	///
-	/// This function is useful for asynchronous handling of [`OnionMessage`]s.
+	/// This function is useful for asynchronous handling of [`OnionMessageV1`]s.
 	/// Handlers have the option to return `None`, indicating that no immediate response should be
 	/// sent. Then, they can transfer the associated [`Responder`] to another task responsible for
 	/// generating the response asynchronously. Subsequently, when the response is prepared and
@@ -1827,7 +1833,7 @@ impl<
 	}
 
 	#[cfg(test)]
-	pub(crate) fn release_pending_msgs(&self) -> HashMap<PublicKey, VecDeque<OnionMessage>> {
+	pub(crate) fn release_pending_msgs(&self) -> HashMap<PublicKey, VecDeque<OnionMessageV1>> {
 		self.enqueue_messages_from_handlers();
 
 		let mut message_recipients = self.message_recipients.lock().unwrap();
@@ -2155,20 +2161,20 @@ impl<
 {
 	fn provided_node_features(&self) -> NodeFeatures {
 		let mut features = NodeFeatures::empty();
-		features.set_onion_messages_optional();
+		features.set_onion_messages_v1_optional();
 		features | self.dns_resolver_handler.provided_node_features()
 	}
 
 	fn provided_init_features(&self, _their_node_id: PublicKey) -> InitFeatures {
 		let mut features = InitFeatures::empty();
-		features.set_onion_messages_optional();
+		features.set_onion_messages_v1_optional();
 		features
 	}
 
 	fn peer_connected(
 		&self, their_node_id: PublicKey, init: &msgs::Init, _inbound: bool,
 	) -> Result<(), ()> {
-		if init.features.supports_onion_messages() {
+		if init.features.supports_onion_messages_v1() {
 			{
 				let mut message_recipients = self.message_recipients.lock().unwrap();
 				message_recipients
@@ -2215,7 +2221,7 @@ impl<
 		CMH: CustomOnionMessageHandler,
 	> OnionMessageHandler for OnionMessenger<ES, NS, L, NL, MR, OMH, APH, DRH, CMH>
 {
-	fn handle_onion_message(&self, peer_node_id: PublicKey, msg: &OnionMessage) {
+	fn handle_onion_message(&self, peer_node_id: PublicKey, msg: &OnionMessageV1) {
 		let logger = WithContext::from(&self.logger, Some(peer_node_id), None, None);
 		macro_rules! log_receive {
 			($message: expr, $with_reply_path: expr) => {
@@ -2370,7 +2376,7 @@ impl<
 	// Before returning any messages to send for the peer, this method will see if any messages were
 	// enqueued in the handler by users, find a path to the corresponding blinded path's introduction
 	// node, and then enqueue the message for sending to the first peer in the full path.
-	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessage> {
+	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessageV1> {
 		self.enqueue_messages_from_handlers();
 
 		let mut message_recipients = self.message_recipients.lock().unwrap();
@@ -2423,13 +2429,13 @@ pub type SimpleRefOnionMessenger<'a, 'b, 'c, 'd, 'e, 'f, 'g, 'h, 'i, 'j, M, T, F
 
 /// Construct onion packet payloads and keys for sending an onion message along the given
 /// `unblinded_path` to the given `destination`.
-fn packet_payloads_and_keys<
+fn packet_payloads_and_keys_v1<
 	T: OnionMessageContents,
 	S: secp256k1::Signing + secp256k1::Verification,
 >(
 	secp_ctx: &Secp256k1<S>, unblinded_path: Vec<PublicKey>, destination: Destination, message: T,
 	mut reply_path: Option<BlindedMessagePath>, session_priv: &SecretKey,
-) -> Result<(Vec<(Payload<T>, [u8; 32])>, Vec<onion_utils::OnionKeys>), SendError> {
+) -> Result<(Vec<(PayloadV1<T>, [u8; 32])>, Vec<onion_utils::OnionKeys>), SendError> {
 	let num_hops = unblinded_path.len() + destination.num_hops();
 	let mut payloads = Vec::with_capacity(num_hops);
 	let mut onion_packet_keys = Vec::with_capacity(num_hops);
@@ -2452,7 +2458,7 @@ fn packet_payloads_and_keys<
 	let mut blinded_path_idx = 0;
 	let mut prev_control_tlvs_ss = None;
 	let mut final_control_tlvs = None;
-	utils::construct_keys_for_onion_message(
+	utils::construct_keys_for_onion_message_v1(
 		secp_ctx,
 		unblinded_path.into_iter(),
 		destination,
@@ -2461,7 +2467,7 @@ fn packet_payloads_and_keys<
 			if num_unblinded_hops != 0 && unblinded_path_idx < num_unblinded_hops {
 				if let Some(ss) = prev_control_tlvs_ss.take() {
 					payloads.push((
-						Payload::Forward(ForwardControlTlvs::Unblinded(ForwardTlvs {
+						PayloadV1::Forward(ForwardControlTlvsV1::Unblinded(ForwardTlvs {
 							next_hop: NextMessageHop::NodeId(unblinded_pk_opt.unwrap()),
 							next_blinding_override: None,
 						})),
@@ -2473,7 +2479,7 @@ fn packet_payloads_and_keys<
 			} else if let Some((intro_node_id, blinding_pt)) = intro_node_id_blinding_pt.take() {
 				if let Some(control_tlvs_ss) = prev_control_tlvs_ss.take() {
 					payloads.push((
-						Payload::Forward(ForwardControlTlvs::Unblinded(ForwardTlvs {
+						PayloadV1::Forward(ForwardControlTlvsV1::Unblinded(ForwardTlvs {
 							next_hop: NextMessageHop::NodeId(intro_node_id),
 							next_blinding_override: Some(blinding_pt),
 						})),
@@ -2483,12 +2489,12 @@ fn packet_payloads_and_keys<
 			}
 			if blinded_path_idx < num_blinded_hops.saturating_sub(1) && enc_payload_opt.is_some() {
 				payloads.push((
-					Payload::Forward(ForwardControlTlvs::Blinded(enc_payload_opt.unwrap())),
+					PayloadV1::Forward(ForwardControlTlvsV1::Blinded(enc_payload_opt.unwrap())),
 					control_tlvs_ss,
 				));
 				blinded_path_idx += 1;
 			} else if let Some(encrypted_payload) = enc_payload_opt {
-				final_control_tlvs = Some(ReceiveControlTlvs::Blinded(encrypted_payload));
+				final_control_tlvs = Some(ReceiveControlTlvsV1::Blinded(encrypted_payload));
 				prev_control_tlvs_ss = Some(control_tlvs_ss);
 			}
 
@@ -2507,7 +2513,7 @@ fn packet_payloads_and_keys<
 
 	if let Some(control_tlvs) = final_control_tlvs {
 		payloads.push((
-			Payload::Receive {
+			PayloadV1::Receive {
 				control_tlvs,
 				reply_path: reply_path.take(),
 				message,
@@ -2518,8 +2524,8 @@ fn packet_payloads_and_keys<
 		));
 	} else {
 		payloads.push((
-			Payload::Receive {
-				control_tlvs: ReceiveControlTlvs::Unblinded(ReceiveTlvs { context: None }),
+			PayloadV1::Receive {
+				control_tlvs: ReceiveControlTlvsV1::Unblinded(ReceiveTlvs { context: None }),
 				reply_path: reply_path.take(),
 				message,
 				control_tlvs_from_local_node: false,
@@ -2532,20 +2538,20 @@ fn packet_payloads_and_keys<
 	Ok((payloads, onion_packet_keys))
 }
 
-/// Errors if the serialized payload size exceeds onion_message::BIG_PACKET_HOP_DATA_LEN
-fn construct_onion_message_packet<T: OnionMessageContents>(
-	payloads: Vec<(Payload<T>, [u8; 32])>, onion_keys: Vec<onion_utils::OnionKeys>,
+/// Errors if the serialized payload size exceeds onion_message::V1_BIG_PACKET_HOP_DATA_LEN
+fn construct_onion_message_packet_v1<T: OnionMessageContents>(
+	payloads: Vec<(PayloadV1<T>, [u8; 32])>, onion_keys: Vec<onion_utils::OnionKeys>,
 	prng_seed: [u8; 32],
-) -> Result<Packet, ()> {
+) -> Result<PacketV1, ()> {
 	// Spec rationale:
 	// "`len` allows larger messages to be sent than the standard 1300 bytes allowed for an HTLC
 	// onion, but this should be used sparingly as it is reduces anonymity set, hence the
 	// recommendation that it either look like an HTLC onion, or if larger, be a fixed size."
 	let payloads_ser_len = onion_utils::payloads_serialized_length(&payloads);
-	let hop_data_len = if payloads_ser_len <= SMALL_PACKET_HOP_DATA_LEN {
-		SMALL_PACKET_HOP_DATA_LEN
-	} else if payloads_ser_len <= BIG_PACKET_HOP_DATA_LEN {
-		BIG_PACKET_HOP_DATA_LEN
+	let hop_data_len = if payloads_ser_len <= V1_SMALL_PACKET_HOP_DATA_LEN {
+		V1_SMALL_PACKET_HOP_DATA_LEN
+	} else if payloads_ser_len <= V1_BIG_PACKET_HOP_DATA_LEN {
+		V1_BIG_PACKET_HOP_DATA_LEN
 	} else {
 		return Err(());
 	};

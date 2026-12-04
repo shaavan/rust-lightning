@@ -33,9 +33,9 @@ const INVOICE_ERROR_TLV_TYPE: u64 = 68;
 // Spec'd in https://github.com/lightning/bolts/pull/1149.
 const STATIC_INVOICE_TLV_TYPE: u64 = 70;
 
-/// A handler for an [`OnionMessage`] containing a BOLT 12 Offers message as its payload.
+/// A handler for an [`OnionMessageV1`] containing a BOLT 12 Offers message as its payload.
 ///
-/// [`OnionMessage`]: crate::ln::msgs::OnionMessage
+/// [`OnionMessageV1`]: crate::ln::msgs::OnionMessageV1
 pub trait OffersMessageHandler {
 	/// Handles the given message by either responding with an [`Bolt12Invoice`], sending a payment,
 	/// or replying with an error.
@@ -75,9 +75,9 @@ impl<T: OffersMessageHandler + ?Sized, O: Deref<Target = T>> OffersMessageHandle
 	}
 }
 
-/// Possible BOLT 12 Offers messages sent and received via an [`OnionMessage`].
+/// Possible BOLT 12 Offers messages sent and received via an [`OnionMessageV1`].
 ///
-/// [`OnionMessage`]: crate::ln::msgs::OnionMessage
+/// [`OnionMessageV1`]: crate::ln::msgs::OnionMessageV1
 #[derive(Clone)]
 pub enum OffersMessage {
 	/// A request for a [`Bolt12Invoice`] for a particular [`Offer`].
