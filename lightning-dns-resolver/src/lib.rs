@@ -340,7 +340,7 @@ mod test {
 			.next_onion_message_for_peer(resolver_id)
 			.map(expect_onion_message_v1)
 			.unwrap();
-		resolver_messenger.get_om().handle_onion_message(payer_id, &query);
+		resolver_messenger.get_om().handle_onion_message_v1(payer_id, &query);
 
 		assert!(resolver_messenger
 			.get_om()
@@ -360,7 +360,7 @@ mod test {
 			assert!(start.elapsed() < Duration::from_secs(10), "Resolution took too long");
 		};
 
-		payer_messenger.handle_onion_message(resolver_id, &response);
+		payer_messenger.handle_onion_message_v1(resolver_id, &response);
 		let resolution = payer.resolved_uri.lock().unwrap().take().unwrap();
 		assert_eq!(resolution.0, name);
 		assert_eq!(resolution.1, payment_id);
@@ -418,7 +418,7 @@ mod test {
 			.next_onion_message_for_peer(resolver_id)
 			.map(expect_onion_message_v1)
 			.unwrap();
-		resolver_messenger.get_om().handle_onion_message(payer_id, &query);
+		resolver_messenger.get_om().handle_onion_message_v1(payer_id, &query);
 
 		assert!(resolver_messenger
 			.get_om()
@@ -438,7 +438,7 @@ mod test {
 			assert!(start.elapsed() < Duration::from_secs(10), "Resolution took too long");
 		};
 
-		payer_messenger.handle_onion_message(resolver_id, &response);
+		payer_messenger.handle_onion_message_v1(resolver_id, &response);
 		let (failed_name, failed_payment_id, definitely_unresolvable) =
 			payer.resolved_error.lock().unwrap().take().unwrap();
 		assert_eq!(failed_name, name);
@@ -514,7 +514,7 @@ mod test {
 			.next_onion_message_for_peer(resolver_id)
 			.map(expect_onion_message_v1)
 			.unwrap();
-		resolver_messenger.handle_onion_message(payer_id, &query);
+		resolver_messenger.handle_onion_message_v1(payer_id, &query);
 
 		let start = Instant::now();
 		while resolver_state.pending_query_count.load(Ordering::Relaxed) != 0 {
