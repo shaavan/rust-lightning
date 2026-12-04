@@ -67,7 +67,7 @@ use crate::offers::offer::OfferBuilder;
 use crate::offers::parse::Bolt12SemanticError;
 use crate::offers::payer_proof::PayerProof;
 use crate::offers::test_utils::{recipient_pubkey, recipient_sign};
-use crate::onion_message::messenger::{DefaultMessageRouter, Destination, MessageRouter, MessageSendInstructions, NodeIdMessageRouter, NullMessageRouter, PeeledOnion, DUMMY_HOPS_PATH_LENGTH, QR_CODED_DUMMY_HOPS_PATH_LENGTH};
+use crate::onion_message::messenger::{DefaultMessageRouter, Destination, MessageRouter, MessageSendInstructions, NodeIdMessageRouter, NullMessageRouter, PeeledOnionV1, DUMMY_HOPS_PATH_LENGTH, QR_CODED_DUMMY_HOPS_PATH_LENGTH};
 use crate::onion_message::offers::OffersMessage;
 use crate::routing::router::{DEFAULT_PAYMENT_DUMMY_HOPS, PaymentParameters, RouteParameters, RouteParametersConfig};
 use crate::sign::NodeSigner;
@@ -217,10 +217,10 @@ fn claim_bolt12_payment<'a, 'b, 'c>(
 }
 
 fn extract_offer_nonce<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMessageV1) -> Nonce {
-	match node.onion_messenger.peel_onion_message(message) {
-		Ok(PeeledOnion::Offers(_, Some(OffersContext::InvoiceRequest { nonce, payment_metadata: _ }), _)) => nonce,
-		Ok(PeeledOnion::Offers(_, context, _)) => panic!("Unexpected onion message context: {:?}", context),
-		Ok(PeeledOnion::Forward(_, _)) => panic!("Unexpected onion message forward"),
+	match node.onion_messenger.peel_onion_message_v1(message) {
+		Ok(PeeledOnionV1::Offers(_, Some(OffersContext::InvoiceRequest { nonce, payment_metadata: _ }), _)) => nonce,
+		Ok(PeeledOnionV1::Offers(_, context, _)) => panic!("Unexpected onion message context: {:?}", context),
+		Ok(PeeledOnionV1::Forward(_, _)) => panic!("Unexpected onion message forward"),
 		Ok(_) => panic!("Unexpected onion message"),
 		Err(e) => panic!("Failed to process onion message {:?}", e),
 	}
@@ -233,10 +233,10 @@ fn extract_offer_nonce<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMessa
 /// [`PayerProof`](crate::offers::payer_proof::PayerProof) via
 /// [`PaidBolt12Invoice::prove_payer_derived`] is re-derived from the invoice's own payer metadata.
 fn extract_payer_context<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMessageV1) -> PaymentId {
-	match node.onion_messenger.peel_onion_message(message) {
-		Ok(PeeledOnion::Offers(_, Some(OffersContext::OutboundPaymentForOffer { payment_id, .. }), _)) => payment_id,
-		Ok(PeeledOnion::Offers(_, context, _)) => panic!("Expected OutboundPaymentForOffer context, got: {:?}", context),
-		Ok(PeeledOnion::Forward(_, _)) => panic!("Unexpected onion message forward"),
+	match node.onion_messenger.peel_onion_message_v1(message) {
+		Ok(PeeledOnionV1::Offers(_, Some(OffersContext::OutboundPaymentForOffer { payment_id, .. }), _)) => payment_id,
+		Ok(PeeledOnionV1::Offers(_, context, _)) => panic!("Expected OutboundPaymentForOffer context, got: {:?}", context),
+		Ok(PeeledOnionV1::Forward(_, _)) => panic!("Unexpected onion message forward"),
 		Ok(_) => panic!("Unexpected onion message"),
 		Err(e) => panic!("Failed to process onion message {:?}", e),
 	}
@@ -245,28 +245,28 @@ fn extract_payer_context<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMes
 pub(super) fn extract_invoice_request<'a, 'b, 'c>(
 	node: &Node<'a, 'b, 'c>, message: &OnionMessageV1
 ) -> (InvoiceRequest, BlindedMessagePath) {
-	match node.onion_messenger.peel_onion_message(message) {
-		Ok(PeeledOnion::Offers(message, _, reply_path)) => match message {
+	match node.onion_messenger.peel_onion_message_v1(message) {
+		Ok(PeeledOnionV1::Offers(message, _, reply_path)) => match message {
 			OffersMessage::InvoiceRequest(invoice_request) => (invoice_request, reply_path.unwrap()),
 			OffersMessage::Invoice(invoice) => panic!("Unexpected invoice: {:?}", invoice),
 			OffersMessage::StaticInvoice(invoice) => panic!("Unexpected static invoice: {:?}", invoice),
 			OffersMessage::InvoiceError(error) => panic!("Unexpected invoice_error: {:?}", error),
 		},
-		Ok(PeeledOnion::Forward(_, _)) => panic!("Unexpected onion message forward"),
+		Ok(PeeledOnionV1::Forward(_, _)) => panic!("Unexpected onion message forward"),
 		Ok(_) => panic!("Unexpected onion message"),
 		Err(e) => panic!("Failed to process onion message {:?}", e),
 	}
 }
 
 fn extract_invoice<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMessageV1) -> (Bolt12Invoice, BlindedMessagePath) {
-	match node.onion_messenger.peel_onion_message(message) {
-		Ok(PeeledOnion::Offers(message, _, reply_path)) => match message {
+	match node.onion_messenger.peel_onion_message_v1(message) {
+		Ok(PeeledOnionV1::Offers(message, _, reply_path)) => match message {
 			OffersMessage::InvoiceRequest(invoice_request) => panic!("Unexpected invoice_request: {:?}", invoice_request),
 			OffersMessage::Invoice(invoice) => (invoice, reply_path.unwrap()),
 			OffersMessage::StaticInvoice(invoice) => panic!("Unexpected static invoice: {:?}", invoice),
 			OffersMessage::InvoiceError(error) => panic!("Unexpected invoice_error: {:?}", error),
 		},
-		Ok(PeeledOnion::Forward(_, _)) => panic!("Unexpected onion message forward"),
+		Ok(PeeledOnionV1::Forward(_, _)) => panic!("Unexpected onion message forward"),
 		Ok(_) => panic!("Unexpected onion message"),
 		Err(e) => panic!("Failed to process onion message {:?}", e),
 	}
@@ -275,14 +275,14 @@ fn extract_invoice<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMessageV1
 fn extract_invoice_error<'a, 'b, 'c>(
 	node: &Node<'a, 'b, 'c>, message: &OnionMessageV1
 ) -> InvoiceError {
-	match node.onion_messenger.peel_onion_message(message) {
-		Ok(PeeledOnion::Offers(message, _, _)) => match message {
+	match node.onion_messenger.peel_onion_message_v1(message) {
+		Ok(PeeledOnionV1::Offers(message, _, _)) => match message {
 			OffersMessage::InvoiceRequest(invoice_request) => panic!("Unexpected invoice_request: {:?}", invoice_request),
 			OffersMessage::Invoice(invoice) => panic!("Unexpected invoice: {:?}", invoice),
 			OffersMessage::StaticInvoice(invoice) => panic!("Unexpected invoice: {:?}", invoice),
 			OffersMessage::InvoiceError(error) => error,
 		},
-		Ok(PeeledOnion::Forward(_, _)) => panic!("Unexpected onion message forward"),
+		Ok(PeeledOnionV1::Forward(_, _)) => panic!("Unexpected onion message forward"),
 		Ok(_) => panic!("Unexpected onion message"),
 		Err(e) => panic!("Failed to process onion message {:?}", e),
 	}
@@ -570,12 +570,12 @@ fn creates_and_pays_for_offer_using_two_hop_blinded_path() {
 	connect_peers(david, bob);
 
 	let onion_message = david.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(david_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(david_id, &onion_message);
 
 	connect_peers(alice, charlie);
 
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (invoice_request, reply_path) = extract_invoice_request(alice, &onion_message);
 	let payment_context = PaymentContext::Bolt12Offer(Bolt12OfferContext {
@@ -593,10 +593,10 @@ fn creates_and_pays_for_offer_using_two_hop_blinded_path() {
 	assert!(check_dummy_hopped_path_length(&reply_path, bob, charlie_id, DUMMY_HOPS_PATH_LENGTH));
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(charlie_id).map(expect_onion_message_v1).unwrap();
-	charlie.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	charlie.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let onion_message = charlie.onion_messenger.next_onion_message_for_peer(david_id).map(expect_onion_message_v1).unwrap();
-	david.onion_messenger.handle_onion_message(charlie_id, &onion_message);
+	david.onion_messenger.handle_onion_message_v1(charlie_id, &onion_message);
 
 	let (invoice, reply_path) = extract_invoice(david, &onion_message);
 	assert_eq!(invoice.amount_msats(), 10_000_000);
@@ -701,10 +701,10 @@ fn creates_and_pays_for_refund_using_two_hop_blinded_path() {
 	connect_peers(alice, charlie);
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(charlie_id).map(expect_onion_message_v1).unwrap();
-	charlie.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	charlie.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let onion_message = charlie.onion_messenger.next_onion_message_for_peer(david_id).map(expect_onion_message_v1).unwrap();
-	david.onion_messenger.handle_onion_message(charlie_id, &onion_message);
+	david.onion_messenger.handle_onion_message_v1(charlie_id, &onion_message);
 
 	let (invoice, reply_path) = extract_invoice(david, &onion_message);
 	assert_eq!(invoice, expected_invoice);
@@ -760,7 +760,7 @@ fn creates_and_pays_for_offer_using_one_hop_blinded_path() {
 	expect_recent_payment!(bob, RecentPaymentDetails::AwaitingInvoice, payment_id);
 
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (invoice_request, reply_path) = extract_invoice_request(alice, &onion_message);
 	let payment_context = PaymentContext::Bolt12Offer(Bolt12OfferContext {
@@ -778,7 +778,7 @@ fn creates_and_pays_for_offer_using_one_hop_blinded_path() {
 	assert!(check_dummy_hopped_path_length(&reply_path, alice, bob_id, DUMMY_HOPS_PATH_LENGTH));
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let (invoice, reply_path) = extract_invoice(bob, &onion_message);
 	assert_eq!(invoice.amount_msats(), 10_000_000);
@@ -836,13 +836,13 @@ fn router_modifies_payment_metadata_in_blinded_path() {
 	// payment paths; the router applies the configured metadata override before the path is built
 	// and embedded in the invoice.
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (invoice_request, _) = extract_invoice_request(alice, &onion_message);
 
 	// Alice -> Bob: invoice (carrying the blinded path with the modified payment_context).
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let (invoice, _) = extract_invoice(bob, &onion_message);
 
@@ -921,12 +921,12 @@ fn pays_for_offer_with_payment_metadata_in_invoice_request_context() {
 	expect_recent_payment!(bob, RecentPaymentDetails::AwaitingInvoice, payment_id);
 
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (invoice_request, _) = extract_invoice_request(alice, &onion_message);
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let (invoice, _) = extract_invoice(bob, &onion_message);
 
@@ -987,7 +987,7 @@ fn creates_and_pays_for_refund_using_one_hop_blinded_path() {
 	let expected_invoice = alice.node.request_refund_payment(&refund).unwrap();
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let (invoice, reply_path) = extract_invoice(bob, &onion_message);
 	assert_eq!(invoice, expected_invoice);
@@ -1055,7 +1055,7 @@ fn fails_paying_invoice_for_refund_on_other_chain() {
 	alice.node.flow.pending_offers_messages.lock().unwrap().push((message, instructions));
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 	check_added_monitors(bob, 0);
 	assert!(bob.node.get_and_clear_pending_msg_events().is_empty());
 	expect_recent_payment!(bob, RecentPaymentDetails::AwaitingInvoice, payment_id);
@@ -1099,7 +1099,7 @@ fn pays_for_offer_without_blinded_paths() {
 	expect_recent_payment!(bob, RecentPaymentDetails::AwaitingInvoice, payment_id);
 
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (invoice_request, _) = extract_invoice_request(alice, &onion_message);
 	let payment_context = PaymentContext::Bolt12Offer(Bolt12OfferContext {
@@ -1114,7 +1114,7 @@ fn pays_for_offer_without_blinded_paths() {
 	});
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let (invoice, _) = extract_invoice(bob, &onion_message);
 	route_bolt12_payment(bob, &[alice], &invoice);
@@ -1156,7 +1156,7 @@ fn pays_for_refund_without_blinded_paths() {
 	let expected_invoice = alice.node.request_refund_payment(&refund).unwrap();
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let (invoice, _) = extract_invoice(bob, &onion_message);
 	assert_eq!(invoice, expected_invoice);
@@ -1232,22 +1232,22 @@ fn send_invoice_requests_with_distinct_reply_path() {
 
 	// Send, extract and verify the first Invoice Request message
 	let onion_message = david.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(david_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(david_id, &onion_message);
 
 	connect_peers(alice, charlie);
 
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (_, reply_path) = extract_invoice_request(alice, &onion_message);
 	assert!(check_dummy_hopped_path_length(&reply_path, alice, charlie_id, DUMMY_HOPS_PATH_LENGTH));
 
 	// Send, extract and verify the second Invoice Request message
 	let onion_message = david.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(david_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(david_id, &onion_message);
 
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (_, reply_path) = extract_invoice_request(alice, &onion_message);
 	assert!(check_dummy_hopped_path_length(&reply_path, alice, frank_id, DUMMY_HOPS_PATH_LENGTH));
@@ -1314,7 +1314,7 @@ fn send_invoice_for_refund_with_distinct_reply_path() {
 	connect_peers(david, bob);
 
 	let onion_message = david.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(david_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(david_id, &onion_message);
 
 	connect_peers(alice, charlie);
 
@@ -1325,7 +1325,7 @@ fn send_invoice_for_refund_with_distinct_reply_path() {
 
 	// Send, extract and verify the second Invoice Request message
 	let onion_message = david.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(david_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(david_id, &onion_message);
 
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
 
@@ -1370,7 +1370,7 @@ fn creates_and_pays_for_offer_with_retry() {
 	bob.node.message_received();
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
 
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (invoice_request, reply_path) = extract_invoice_request(alice, &onion_message);
 	let payment_context = PaymentContext::Bolt12Offer(Bolt12OfferContext {
@@ -1387,7 +1387,7 @@ fn creates_and_pays_for_offer_with_retry() {
 	assert_ne!(invoice_request.payer_signing_pubkey(), bob_id);
 	assert!(check_dummy_hopped_path_length(&reply_path, alice, bob_id, DUMMY_HOPS_PATH_LENGTH));
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	// Expect no more OffersMessage to be enqueued by this point, even after calling
 	// handle_message_received.
@@ -1438,7 +1438,7 @@ fn pays_bolt12_invoice_asynchronously() {
 	expect_recent_payment!(bob, RecentPaymentDetails::AwaitingInvoice, payment_id);
 
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (invoice_request, _) = extract_invoice_request(alice, &onion_message);
 	let payment_context = PaymentContext::Bolt12Offer(Bolt12OfferContext {
@@ -1453,11 +1453,11 @@ fn pays_bolt12_invoice_asynchronously() {
 	});
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	// Re-process the same onion message to ensure idempotency —
 	// we should not generate a duplicate `InvoiceReceived` event.
-	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let mut events = bob.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
@@ -1537,7 +1537,7 @@ fn creates_offer_with_blinded_path_using_unannounced_introduction_node() {
 	expect_recent_payment!(bob, RecentPaymentDetails::AwaitingInvoice, payment_id);
 
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (invoice_request, reply_path) = extract_invoice_request(alice, &onion_message);
 	let payment_context = PaymentContext::Bolt12Offer(Bolt12OfferContext {
@@ -1554,7 +1554,7 @@ fn creates_offer_with_blinded_path_using_unannounced_introduction_node() {
 	assert_eq!(reply_path.introduction_node(), &IntroductionNode::NodeId(alice_id));
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let (invoice, reply_path) = extract_invoice(bob, &onion_message);
 	assert_ne!(invoice.signing_pubkey(), alice_id);
@@ -1698,7 +1698,7 @@ fn fails_authentication_when_handling_invoice_request() {
 	}
 
 	let onion_message = david.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(david_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(david_id, &onion_message);
 
 	let (invoice_request, reply_path) = extract_invoice_request(alice, &onion_message);
 	assert_eq!(invoice_request.amount_msats(), Some(10_000_000));
@@ -1724,10 +1724,10 @@ fn fails_authentication_when_handling_invoice_request() {
 	connect_peers(david, bob);
 
 	let onion_message = david.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(david_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(david_id, &onion_message);
 
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (invoice_request, reply_path) = extract_invoice_request(alice, &onion_message);
 	assert_eq!(invoice_request.amount_msats(), Some(10_000_000));
@@ -1822,12 +1822,12 @@ fn fails_authentication_when_handling_invoice_for_offer() {
 	connect_peers(david, bob);
 
 	let onion_message = david.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(david_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(david_id, &onion_message);
 
 	connect_peers(alice, charlie);
 
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (invoice_request, reply_path) = extract_invoice_request(alice, &onion_message);
 	assert_eq!(invoice_request.amount_msats(), Some(10_000_000));
@@ -1835,10 +1835,10 @@ fn fails_authentication_when_handling_invoice_for_offer() {
 	assert!(check_dummy_hopped_path_length(&reply_path, david, charlie_id, DUMMY_HOPS_PATH_LENGTH));
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(charlie_id).map(expect_onion_message_v1).unwrap();
-	charlie.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	charlie.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let onion_message = charlie.onion_messenger.next_onion_message_for_peer(david_id).map(expect_onion_message_v1).unwrap();
-	david.onion_messenger.handle_onion_message(charlie_id, &onion_message);
+	david.onion_messenger.handle_onion_message_v1(charlie_id, &onion_message);
 
 	expect_recent_payment!(david, RecentPaymentDetails::AwaitingInvoice, payment_id);
 }
@@ -1904,7 +1904,7 @@ fn fails_authentication_when_handling_invoice_for_refund() {
 	}
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(david_id).map(expect_onion_message_v1).unwrap();
-	david.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	david.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let (invoice, _) = extract_invoice(david, &onion_message);
 	assert_eq!(invoice, expected_invoice);
@@ -1937,10 +1937,10 @@ fn fails_authentication_when_handling_invoice_for_refund() {
 	connect_peers(alice, charlie);
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(charlie_id).map(expect_onion_message_v1).unwrap();
-	charlie.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	charlie.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let onion_message = charlie.onion_messenger.next_onion_message_for_peer(david_id).map(expect_onion_message_v1).unwrap();
-	david.onion_messenger.handle_onion_message(charlie_id, &onion_message);
+	david.onion_messenger.handle_onion_message_v1(charlie_id, &onion_message);
 
 	let (invoice, _) = extract_invoice(david, &onion_message);
 	assert_eq!(invoice, expected_invoice);
@@ -2263,18 +2263,18 @@ fn fails_sending_invoice_without_blinded_payment_paths_for_offer() {
 	connect_peers(david, bob);
 
 	let onion_message = david.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(david_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(david_id, &onion_message);
 
 	connect_peers(alice, charlie);
 
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(charlie_id).map(expect_onion_message_v1).unwrap();
-	charlie.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	charlie.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let onion_message = charlie.onion_messenger.next_onion_message_for_peer(david_id).map(expect_onion_message_v1).unwrap();
-	david.onion_messenger.handle_onion_message(charlie_id, &onion_message);
+	david.onion_messenger.handle_onion_message_v1(charlie_id, &onion_message);
 
 	let invoice_error = extract_invoice_error(david, &onion_message);
 	assert_eq!(invoice_error, InvoiceError::from(Bolt12SemanticError::MissingPaths));
@@ -2385,10 +2385,10 @@ fn fails_paying_invoice_more_than_once() {
 	connect_peers(alice, charlie);
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(charlie_id).map(expect_onion_message_v1).unwrap();
-	charlie.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	charlie.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let onion_message = charlie.onion_messenger.next_onion_message_for_peer(david_id).map(expect_onion_message_v1).unwrap();
-	david.onion_messenger.handle_onion_message(charlie_id, &onion_message);
+	david.onion_messenger.handle_onion_message_v1(charlie_id, &onion_message);
 
 	// David initiates paying the first invoice
 	let payment_context = PaymentContext::Bolt12Refund(Bolt12RefundContext { payment_metadata: None, invoice_request: Some(refund.invoice_request_fields()) });
@@ -2406,10 +2406,10 @@ fn fails_paying_invoice_more_than_once() {
 	connect_peers(david, bob);
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(charlie_id).map(expect_onion_message_v1).unwrap();
-	charlie.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	charlie.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let onion_message = charlie.onion_messenger.next_onion_message_for_peer(david_id).map(expect_onion_message_v1).unwrap();
-	david.onion_messenger.handle_onion_message(charlie_id, &onion_message);
+	david.onion_messenger.handle_onion_message_v1(charlie_id, &onion_message);
 
 	let (invoice2, _) = extract_invoice(david, &onion_message);
 	assert_eq!(invoice1.payer_metadata(), invoice2.payer_metadata());
@@ -2475,18 +2475,18 @@ fn fails_paying_invoice_with_unknown_required_features() {
 	connect_peers(david, bob);
 
 	let onion_message = david.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(david_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(david_id, &onion_message);
 
 	connect_peers(alice, charlie);
 
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (invoice_request, reply_path) = extract_invoice_request(alice, &onion_message);
 	let nonce = extract_offer_nonce(alice, &onion_message);
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(charlie_id).map(expect_onion_message_v1).unwrap();
-	charlie.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	charlie.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	// Drop the invoice in favor for one with unknown required features.
 	let onion_message = charlie.onion_messenger.next_onion_message_for_peer(david_id).map(expect_onion_message_v1).unwrap();
@@ -2521,10 +2521,10 @@ fn fails_paying_invoice_with_unknown_required_features() {
 	alice.node.flow.pending_offers_messages.lock().unwrap().push((message, instructions));
 
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(charlie_id).map(expect_onion_message_v1).unwrap();
-	charlie.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	charlie.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let onion_message = charlie.onion_messenger.next_onion_message_for_peer(david_id).map(expect_onion_message_v1).unwrap();
-	david.onion_messenger.handle_onion_message(charlie_id, &onion_message);
+	david.onion_messenger.handle_onion_message_v1(charlie_id, &onion_message);
 
 	// Confirm that david drops this failed payment from his pending outbound payments.
 	match get_event!(david, Event::PaymentFailed) {
@@ -2556,10 +2556,10 @@ fn rejects_keysend_to_non_static_invoice_path() {
 	let payment_id = PaymentId([1; 32]);
 	nodes[0].node.pay_for_offer(&offer, Some(amt_msat), payment_id, Default::default()).unwrap();
 	let invreq_om = nodes[0].onion_messenger.next_onion_message_for_peer(nodes[1].node.get_our_node_id()).map(expect_onion_message_v1).unwrap();
-	nodes[1].onion_messenger.handle_onion_message(nodes[0].node.get_our_node_id(), &invreq_om);
+	nodes[1].onion_messenger.handle_onion_message_v1(nodes[0].node.get_our_node_id(), &invreq_om);
 	let invoice_om = nodes[1].onion_messenger.next_onion_message_for_peer(nodes[0].node.get_our_node_id()).map(expect_onion_message_v1).unwrap();
 	let invoice = extract_invoice(&nodes[0], &invoice_om).0;
-	nodes[0].onion_messenger.handle_onion_message(nodes[1].node.get_our_node_id(), &invoice_om);
+	nodes[0].onion_messenger.handle_onion_message_v1(nodes[1].node.get_our_node_id(), &invoice_om);
 
 	route_bolt12_payment(&nodes[0], &[&nodes[1]], &invoice);
 	expect_recent_payment!(nodes[0], RecentPaymentDetails::Pending, payment_id);
@@ -2647,13 +2647,13 @@ fn no_double_pay_with_stale_channelmanager() {
 	expect_recent_payment!(nodes[0], RecentPaymentDetails::AwaitingInvoice, payment_id);
 
 	let invreq_om = nodes[0].onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	nodes[1].onion_messenger.handle_onion_message(alice_id, &invreq_om);
+	nodes[1].onion_messenger.handle_onion_message_v1(alice_id, &invreq_om);
 
 	// Save the manager while the payment is in state AwaitingInvoice so we can reload it later.
 	let alice_chan_manager_serialized = nodes[0].node.encode();
 
 	let invoice_om = nodes[1].onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	nodes[0].onion_messenger.handle_onion_message(bob_id, &invoice_om);
+	nodes[0].onion_messenger.handle_onion_message_v1(bob_id, &invoice_om);
 	let payment_hash = extract_invoice(&nodes[0], &invoice_om).0.payment_hash();
 
 	let expected_route: &[&[&Node]] = &[&[&nodes[1]], &[&nodes[1]]];
@@ -2689,7 +2689,7 @@ fn no_double_pay_with_stale_channelmanager() {
 	check_added_monitors(&nodes[0], 2);
 
 	// Alice receives a duplicate invoice, but the payment should be transitioned to Retryable by now.
-	nodes[0].onion_messenger.handle_onion_message(bob_id, &invoice_om);
+	nodes[0].onion_messenger.handle_onion_message_v1(bob_id, &invoice_om);
 	// Previously, Alice would've attempted to pay the invoice a 2nd time. In this test case, this 2nd
 	// attempt would have resulted in a PaymentFailed event here, since the only channels between
 	// Alice and Bob is closed. Since no 2nd attempt should be made, check that no events are
@@ -2755,7 +2755,7 @@ fn creates_and_pays_for_phantom_offer() {
 			nodes[0].onion_messenger.next_onion_message_for_peer(recipient_id).map(expect_onion_message_v1).unwrap();
 		let _discard =
 			nodes[0].onion_messenger.next_onion_message_for_peer(non_recipient_id).map(expect_onion_message_v1).unwrap();
-		recipient.onion_messenger.handle_onion_message(node_a_id, &onion_message);
+		recipient.onion_messenger.handle_onion_message_v1(node_a_id, &onion_message);
 
 		let (invoice_request, _) = extract_invoice_request(&recipient, &onion_message);
 		let payment_context = PaymentContext::Bolt12Offer(Bolt12OfferContext {
@@ -2771,7 +2771,7 @@ fn creates_and_pays_for_phantom_offer() {
 
 		let onion_message =
 			recipient.onion_messenger.next_onion_message_for_peer(node_a_id).map(expect_onion_message_v1).unwrap();
-		nodes[0].onion_messenger.handle_onion_message(recipient_id, &onion_message);
+		nodes[0].onion_messenger.handle_onion_message_v1(recipient_id, &onion_message);
 
 		let (invoice, _) = extract_invoice(&nodes[0], &onion_message);
 		assert_eq!(invoice.amount_msats(), 10_000_000);
@@ -2822,13 +2822,13 @@ fn creates_and_verifies_payer_proof_after_offer_payment() {
 
 	// Bob sends invoice request to Alice
 	let onion_message = bob.onion_messenger.next_onion_message_for_peer(alice_id).map(expect_onion_message_v1).unwrap();
-	alice.onion_messenger.handle_onion_message(bob_id, &onion_message);
+	alice.onion_messenger.handle_onion_message_v1(bob_id, &onion_message);
 
 	let (invoice_request, _) = extract_invoice_request(alice, &onion_message);
 
 	// Alice sends invoice back to Bob
 	let onion_message = alice.onion_messenger.next_onion_message_for_peer(bob_id).map(expect_onion_message_v1).unwrap();
-	bob.onion_messenger.handle_onion_message(alice_id, &onion_message);
+	bob.onion_messenger.handle_onion_message_v1(alice_id, &onion_message);
 
 	let (invoice, _) = extract_invoice(bob, &onion_message);
 	assert_eq!(invoice.amount_msats(), 10_000_000);
@@ -2946,7 +2946,7 @@ fn get_invoice_via_offer_flow<'a, 'b, 'c>(
 	payer.node.pay_for_offer(offer, None, orig_payment_id, Default::default()).unwrap();
 
 	let invoice_request_onion_message = payer.onion_messenger.next_onion_message_for_peer(payee_id).map(expect_onion_message_v1).unwrap();
-	payee.onion_messenger.handle_onion_message(payer_id, &invoice_request_onion_message);
+	payee.onion_messenger.handle_onion_message_v1(payer_id, &invoice_request_onion_message);
 
 	let (invoice_request, _) = extract_invoice_request(payee, &invoice_request_onion_message);
 	let payment_context = PaymentContext::Bolt12Offer(Bolt12OfferContext {
@@ -2961,7 +2961,7 @@ fn get_invoice_via_offer_flow<'a, 'b, 'c>(
 	});
 
 	let onion_message = payee.onion_messenger.next_onion_message_for_peer(payer_id).map(expect_onion_message_v1).unwrap();
-	payer.onion_messenger.handle_onion_message(payee_id, &onion_message);
+	payer.onion_messenger.handle_onion_message_v1(payee_id, &onion_message);
 
 	let invoice = match get_event!(payer, Event::InvoiceReceived) {
 		Event::InvoiceReceived { invoice, .. } => invoice,
@@ -3316,17 +3316,17 @@ fn onion_messages_do_not_probe_private_real_scids() {
 			},
 		).unwrap();
 		let incoming = attacker.onion_messenger.next_onion_message_for_peer(victim_id).map(expect_onion_message_v1).unwrap();
-		victim.onion_messenger.handle_onion_message(attacker_id, &incoming);
+		victim.onion_messenger.handle_onion_message_v1(attacker_id, &incoming);
 		let forwarded = victim.onion_messenger.next_onion_message_for_peer(other_id).map(expect_onion_message_v1)?;
-		other_endpoint.onion_messenger.handle_onion_message(victim_id, &forwarded);
+		other_endpoint.onion_messenger.handle_onion_message_v1(victim_id, &forwarded);
 		other_endpoint.onion_messenger.next_onion_message_for_peer(attacker_id).map(expect_onion_message_v1)
 	};
 
 	// A local alias is valid, while an unrelated SCID has no observable reply.
 	let alias_response = probe(alias).unwrap();
 	assert!(matches!(
-		attacker.onion_messenger.peel_onion_message(&alias_response),
-		Ok(PeeledOnion::Offers(OffersMessage::InvoiceError(_), _, _)),
+		attacker.onion_messenger.peel_onion_message_v1(&alias_response),
+		Ok(PeeledOnionV1::Offers(OffersMessage::InvoiceError(_), _, _)),
 	));
 	assert!(probe(private_scid ^ (1u64 << 63)).is_none());
 

@@ -1019,7 +1019,7 @@ impl<T: CustomOnionMessageHandler + ?Sized, C: Deref<Target = T>> CustomOnionMes
 /// A processed incoming onion message, containing either a Forward (another onion message)
 /// or a Receive payload with decrypted contents.
 #[derive(Clone, Debug)]
-pub enum PeeledOnion<T: OnionMessageContents> {
+pub enum PeeledOnionV1<T: OnionMessageContents> {
 	/// Forwarded onion, with the next node id and a new onion
 	Forward(NextMessageHop, OnionMessageV1),
 	/// Received offers onion message, with decrypted contents, context, and reply path
@@ -1153,10 +1153,10 @@ pub fn create_onion_message_v1<
 ///
 /// Returns either the next layer of the onion for forwarding or the decrypted content for the
 /// receiver.
-pub fn peel_onion_message<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHandler>(
+pub fn peel_onion_message_v1<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHandler>(
 	msg: &OnionMessageV1, secp_ctx: &Secp256k1<secp256k1::All>, node_signer: NS, logger: L,
 	custom_handler: CMH,
-) -> Result<PeeledOnion<CMH::CustomMessage>, ()> {
+) -> Result<PeeledOnionV1<CMH::CustomMessage>, ()> {
 	let control_tlvs_ss = match node_signer.ecdh(Recipient::Node, &msg.blinding_point, None) {
 		Ok(ss) => ss,
 		Err(e) => {
@@ -1190,10 +1190,10 @@ pub fn peel_onion_message<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHand
 	);
 
 	// Constructs the next onion message using packet data and blinding logic.
-	let build_outbound_onion_message = |packet_pubkey: PublicKey,
-	                                    next_hop_hmac: [u8; 32],
-	                                    new_packet_bytes: Vec<u8>,
-	                                    blinding_point_opt: Option<PublicKey>|
+	let build_outbound_onion_message_v1 = |packet_pubkey: PublicKey,
+	                                       next_hop_hmac: [u8; 32],
+	                                       new_packet_bytes: Vec<u8>,
+	                                       blinding_point_opt: Option<PublicKey>|
 	 -> Result<OnionMessageV1, ()> {
 		let new_pubkey =
 			match onion_utils::next_hop_pubkey(&secp_ctx, packet_pubkey, &onion_decode_ss) {
@@ -1255,10 +1255,10 @@ pub fn peel_onion_message<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHand
 						}
 					},
 				}
-				Ok(PeeledOnion::Offers(msg, Some(ctx), reply_path))
+				Ok(PeeledOnionV1::Offers(msg, Some(ctx), reply_path))
 			},
 			(ParsedOnionMessageContents::Offers(msg), None) => {
-				Ok(PeeledOnion::Offers(msg, None, reply_path))
+				Ok(PeeledOnionV1::Offers(msg, None, reply_path))
 			},
 			(
 				ParsedOnionMessageContents::AsyncPayments(msg),
@@ -1268,17 +1268,17 @@ pub fn peel_onion_message<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHand
 					log_trace!(logger, "Received an unauthenticated async payments onion message");
 					return Err(());
 				}
-				Ok(PeeledOnion::AsyncPayments(msg, ctx, reply_path))
+				Ok(PeeledOnionV1::AsyncPayments(msg, ctx, reply_path))
 			},
 			(ParsedOnionMessageContents::Custom(msg), Some(MessageContext::Custom(ctx))) => {
 				if !control_tlvs_from_local_node {
 					log_trace!(logger, "Received an unauthenticated custom onion message");
 					return Err(());
 				}
-				Ok(PeeledOnion::Custom(msg, Some(ctx), reply_path))
+				Ok(PeeledOnionV1::Custom(msg, Some(ctx), reply_path))
 			},
 			(ParsedOnionMessageContents::Custom(msg), None) => {
-				Ok(PeeledOnion::Custom(msg, None, reply_path))
+				Ok(PeeledOnionV1::Custom(msg, None, reply_path))
 			},
 			(
 				ParsedOnionMessageContents::DNSResolver(msg),
@@ -1288,10 +1288,10 @@ pub fn peel_onion_message<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHand
 					log_trace!(logger, "Received an unauthenticated DNS resolver onion message");
 					return Err(());
 				}
-				Ok(PeeledOnion::DNSResolver(msg, Some(ctx), reply_path))
+				Ok(PeeledOnionV1::DNSResolver(msg, Some(ctx), reply_path))
 			},
 			(ParsedOnionMessageContents::DNSResolver(msg), None) => {
-				Ok(PeeledOnion::DNSResolver(msg, None, reply_path))
+				Ok(PeeledOnionV1::DNSResolver(msg, None, reply_path))
 			},
 			_ => {
 				log_trace!(
@@ -1310,13 +1310,13 @@ pub fn peel_onion_message<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHand
 				return Err(());
 			}
 
-			let onion_message = build_outbound_onion_message(
+			let onion_message = build_outbound_onion_message_v1(
 				msg.onion_routing_packet.public_key,
 				next_hop_hmac,
 				new_packet_bytes,
 				None,
 			)?;
-			peel_onion_message(&onion_message, secp_ctx, node_signer, logger, custom_handler)
+			peel_onion_message_v1(&onion_message, secp_ctx, node_signer, logger, custom_handler)
 		},
 		Ok((
 			Payload::Forward(ForwardControlTlvs::Unblinded(ForwardTlvs {
@@ -1325,14 +1325,14 @@ pub fn peel_onion_message<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageHand
 			})),
 			Some((next_hop_hmac, new_packet_bytes)),
 		)) => {
-			let onion_message = build_outbound_onion_message(
+			let onion_message = build_outbound_onion_message_v1(
 				msg.onion_routing_packet.public_key,
 				next_hop_hmac,
 				new_packet_bytes,
 				next_blinding_override,
 			)?;
 
-			Ok(PeeledOnion::Forward(next_hop, onion_message))
+			Ok(PeeledOnionV1::Forward(next_hop, onion_message))
 		},
 		Err(e) => {
 			log_trace!(logger, "Errored decoding onion message packet: {:?}", e);
@@ -1805,10 +1805,10 @@ impl<
 		self.enqueue_outbound_onion_message(onion_message.into(), first_node_id, addresses)
 	}
 
-	pub(crate) fn peel_onion_message(
+	pub(crate) fn peel_onion_message_v1(
 		&self, msg: &OnionMessageV1,
-	) -> Result<PeeledOnion<CMH::CustomMessage>, ()> {
-		peel_onion_message(
+	) -> Result<PeeledOnionV1<CMH::CustomMessage>, ()> {
+		peel_onion_message_v1(
 			msg,
 			&self.secp_ctx,
 			&self.node_signer,
@@ -2225,7 +2225,7 @@ impl<
 		CMH: CustomOnionMessageHandler,
 	> OnionMessageHandler for OnionMessenger<ES, NS, L, NL, MR, OMH, APH, DRH, CMH>
 {
-	fn handle_onion_message(&self, peer_node_id: PublicKey, msg: &OnionMessageV1) {
+	fn handle_onion_message_v1(&self, peer_node_id: PublicKey, msg: &OnionMessageV1) {
 		let logger = WithContext::from(&self.logger, Some(peer_node_id), None, None);
 		macro_rules! log_receive {
 			($message: expr, $with_reply_path: expr) => {
@@ -2238,8 +2238,8 @@ impl<
 			};
 		}
 
-		match self.peel_onion_message(msg) {
-			Ok(PeeledOnion::Offers(message, context, reply_path)) => {
+		match self.peel_onion_message_v1(msg) {
+			Ok(PeeledOnionV1::Offers(message, context, reply_path)) => {
 				log_receive!(message, reply_path.is_some());
 				let responder = reply_path.map(Responder::new);
 				let response_instructions =
@@ -2248,7 +2248,7 @@ impl<
 					let _ = self.handle_onion_message_v1_response(msg, instructions);
 				}
 			},
-			Ok(PeeledOnion::AsyncPayments(message, context, reply_path)) => {
+			Ok(PeeledOnionV1::AsyncPayments(message, context, reply_path)) => {
 				log_receive!(message, reply_path.is_some());
 				let responder = reply_path.map(Responder::new);
 				match message {
@@ -2287,7 +2287,7 @@ impl<
 					},
 				}
 			},
-			Ok(PeeledOnion::DNSResolver(message, context, reply_path)) => {
+			Ok(PeeledOnionV1::DNSResolver(message, context, reply_path)) => {
 				log_receive!(message, reply_path.is_some());
 				let responder = reply_path.map(Responder::new);
 				match message {
@@ -2334,7 +2334,7 @@ impl<
 					},
 				}
 			},
-			Ok(PeeledOnion::Custom(message, context, reply_path)) => {
+			Ok(PeeledOnionV1::Custom(message, context, reply_path)) => {
 				log_receive!(message, reply_path.is_some());
 				let responder = reply_path.map(Responder::new);
 				let response_instructions =
@@ -2343,7 +2343,7 @@ impl<
 					let _ = self.handle_onion_message_v1_response(msg, instructions);
 				}
 			},
-			Ok(PeeledOnion::Forward(next_hop, onion_message)) => {
+			Ok(PeeledOnionV1::Forward(next_hop, onion_message)) => {
 				let _ = self.enqueue_forwarded_onion_message_v1(
 					Some(peer_node_id),
 					next_hop,
