@@ -802,6 +802,32 @@ impl From<AccountableBool<bool>> for bool {
 	}
 }
 
+/// An outbound onion message, with its wire version selected explicitly.
+///
+/// This wrapper does not add a discriminator to the encoded message; each variant uses its own
+/// Lightning message type and encoding.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub enum OnionMessage {
+	/// A version 1 onion message.
+	V1(OnionMessageV1),
+}
+
+impl OnionMessage {
+	/// Counts the wire-message body against the outbound buffer limits without adding a version tag.
+	pub(crate) fn serialized_length(&self) -> usize {
+		match self {
+			Self::V1(message) => message.serialized_length(),
+		}
+	}
+}
+
+impl From<OnionMessageV1> for OnionMessage {
+	/// Identifies an OMv1 message for the outbound queue without changing its wire encoding.
+	fn from(message: OnionMessageV1) -> Self {
+		Self::V1(message)
+	}
+}
+
 /// An [`onion message`] to be sent to or received from a peer.
 ///
 /// [`onion message`]: https://github.com/lightning/bolts/blob/master/04-onion-routing.md#onion-messages
@@ -2483,11 +2509,12 @@ pub trait OnionMessageHandler: BaseMessageHandler {
 	/// Handle an incoming `onion_message` message from the given peer.
 	fn handle_onion_message(&self, peer_node_id: PublicKey, msg: &OnionMessageV1);
 
-	/// Returns the next pending onion message for the peer with the given node id.
+	/// Returns the oldest outbound onion message for the given peer, or `None` if none are queued.
+	/// The returned variant identifies the wire version.
 	///
 	/// Note that onion messages can only be provided upstream via this method and *not* via
 	/// [`BaseMessageHandler::get_and_clear_pending_msg_events`].
-	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessageV1>;
+	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessage>;
 
 	/// Performs actions that should happen roughly every ten seconds after startup. Allows handlers
 	/// to drop any buffered onion messages intended for prospective peerst.
@@ -2498,7 +2525,7 @@ impl<T: OnionMessageHandler + ?Sized, O: Deref<Target = T>> OnionMessageHandler 
 	fn handle_onion_message(&self, peer_node_id: PublicKey, msg: &OnionMessageV1) {
 		self.deref().handle_onion_message(peer_node_id, msg)
 	}
-	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessageV1> {
+	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessage> {
 		self.deref().next_onion_message_for_peer(peer_node_id)
 	}
 	fn timer_tick_occurred(&self) {
