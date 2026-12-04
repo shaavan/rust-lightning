@@ -1,0 +1,11 @@
+# API Updates
+ * OMv1 sending methods on `OnionMessenger` now explicitly include `v1`:
+   `send_onion_message_v1`, `forward_onion_message_v1`, and
+   `handle_onion_message_v1_response`. The test utility for sending along a
+   supplied path is renamed to `send_onion_message_v1_using_path`.
+   Callers must use the new names; no compatibility aliases are provided.
+   Message construction, forwarding, and wire encoding remain unchanged.
+ * `OnionMessageHandler::next_onion_message_for_peer` returns `OnionMessage`
+   instead of `OnionMessageV1`. Its `V1` variant wraps the message for the shared
+   outbound queue. Custom handlers and dispatchers must use the enum. Queue order,
+   buffer accounting, connection handling, and wire encoding remain unchanged.

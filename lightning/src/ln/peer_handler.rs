@@ -223,9 +223,7 @@ impl RoutingMessageHandler for IgnoringMessageHandler {
 
 impl OnionMessageHandler for IgnoringMessageHandler {
 	fn handle_onion_message(&self, _their_node_id: PublicKey, _msg: &msgs::OnionMessageV1) {}
-	fn next_onion_message_for_peer(
-		&self, _peer_node_id: PublicKey,
-	) -> Option<msgs::OnionMessageV1> {
+	fn next_onion_message_for_peer(&self, _peer_node_id: PublicKey) -> Option<msgs::OnionMessage> {
 		None
 	}
 	fn timer_tick_occurred(&self) {}
@@ -1579,7 +1577,9 @@ impl<
 					if let Some(next_onion_message) =
 						handler.next_onion_message_for_peer(peer_node_id)
 					{
-						let msg = Message::OnionMessageV1(next_onion_message);
+						let msg = match next_onion_message {
+							msgs::OnionMessage::V1(message) => Message::OnionMessageV1(message),
+						};
 						// OMs are delivered on a best-effort basis, drop if unsendable.
 						let _ = self.enqueue_message(peer, msg);
 					}
