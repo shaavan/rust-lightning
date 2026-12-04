@@ -89,6 +89,14 @@ pub(crate) fn gen_rho_mu_from_shared_secret(shared_secret: &[u8]) -> ([u8; 32], 
 	(hmac_rho, hmac_mu)
 }
 
+/// Derives the key used to add or remove one OMv2 application-payload encryption layer.
+#[inline]
+pub(crate) fn gen_delta_from_shared_secret(shared_secret: &[u8]) -> [u8; 32] {
+	let mut delta = HmacEngine::<Sha256>::new(b"delta");
+	delta.input(shared_secret);
+	Hmac::from_engine(delta).to_byte_array()
+}
+
 #[inline]
 pub(super) fn gen_um_from_shared_secret(shared_secret: &[u8]) -> [u8; 32] {
 	assert_eq!(shared_secret.len(), 32);
@@ -113,9 +121,9 @@ pub(super) fn gen_ammagext_from_shared_secret(shared_secret: &[u8]) -> [u8; 32] 
 	Hmac::from_engine(hmac).to_byte_array()
 }
 
-#[cfg(test)]
+/// Derives the deterministic initial routing-header padding from the onion session secret.
 #[inline]
-pub(super) fn gen_pad_from_shared_secret(shared_secret: &[u8]) -> [u8; 32] {
+pub(crate) fn gen_pad_from_shared_secret(shared_secret: &[u8]) -> [u8; 32] {
 	assert_eq!(shared_secret.len(), 32);
 	let mut hmac = HmacEngine::<Sha256>::new(b"pad");
 	hmac.input(&shared_secret);
@@ -138,6 +146,13 @@ pub(crate) fn next_hop_pubkey<T: secp256k1::Verification>(
 
 trait HopInfo {
 	fn node_pubkey(&self) -> &PublicKey;
+}
+
+impl HopInfo for PublicKey {
+	/// Supplies a blinded node id to the shared onion session-key derivation.
+	fn node_pubkey(&self) -> &PublicKey {
+		self
+	}
 }
 
 trait PathHop {
@@ -365,6 +380,30 @@ where
 
 		(shared_secret, blinding_factor, ephemeral_pubkey, route_hop_opt, idx)
 	})
+}
+
+/// Derives routing keys and payload encryption keys over the blinded node ids of an OMv2 route.
+pub(crate) fn construct_onion_message_v2_keys<T: secp256k1::Signing>(
+	secp_ctx: &Secp256k1<T>, hops: &[PublicKey], session_priv: &SecretKey,
+) -> Vec<(OnionKeys, [u8; 32])> {
+	construct_onion_keys_generic(secp_ctx, hops, None, session_priv)
+		.map(|(shared_secret, _blinding_factor, ephemeral_pubkey, _, _)| {
+			let (rho, mu) = gen_rho_mu_from_shared_secret(shared_secret.as_ref());
+			let delta = gen_delta_from_shared_secret(shared_secret.as_ref());
+			(
+				OnionKeys {
+					#[cfg(test)]
+					shared_secret,
+					#[cfg(test)]
+					blinding_factor: _blinding_factor,
+					ephemeral_pubkey,
+					rho,
+					mu,
+				},
+				delta,
+			)
+		})
+		.collect()
 }
 
 // can only fail if an intermediary hop has an invalid public key or session_priv is invalid
@@ -781,6 +820,7 @@ pub(super) fn construct_onion_packet(
 		onion_keys,
 		packet,
 		Some(associated_data),
+		|_, _| {},
 	)
 }
 
@@ -816,6 +856,7 @@ pub(super) fn construct_trampoline_onion_packet(
 		onion_keys,
 		packet_data,
 		Some(associated_data),
+		|_, _| {},
 	)
 }
 
@@ -837,6 +878,7 @@ pub(super) fn construct_onion_packet_with_writable_hopdata<HD: Writeable>(
 		onion_keys,
 		packet,
 		Some(associated_data),
+		|_, _| {},
 	)
 }
 
@@ -858,6 +900,21 @@ impl AsMut<[u8]> for FixedSizeOnionPacket {
 	}
 }
 
+/// Holds a Sphinx routing header before its version-specific packet fields are attached.
+pub(crate) struct OnionRoutingHeader {
+	pub(crate) public_key: PublicKey,
+	pub(crate) data: Vec<u8>,
+	pub(crate) hmac: [u8; 32],
+}
+
+impl Packet for OnionRoutingHeader {
+	type Data = Vec<u8>;
+	/// Retains the header and authenticator produced by the shared Sphinx construction loop.
+	fn new(public_key: PublicKey, data: Vec<u8>, hmac: [u8; 32]) -> Self {
+		Self { public_key, data, hmac }
+	}
+}
+
 pub(crate) fn payloads_serialized_length<HD: Writeable>(payloads: &Vec<HD>) -> usize {
 	payloads.iter().map(|p| p.serialized_length() + 32 /* HMAC */).sum()
 }
@@ -865,19 +922,42 @@ pub(crate) fn payloads_serialized_length<HD: Writeable>(payloads: &Vec<HD>) -> u
 pub(crate) fn construct_onion_message_packet<HD: Writeable, P: Packet<Data = Vec<u8>>>(
 	payloads: Vec<HD>, onion_keys: Vec<OnionKeys>, prng_seed: [u8; 32], packet_data_len: usize,
 ) -> Result<P, ()> {
-	let mut packet_data = vec![0; packet_data_len];
+	construct_onion_message_packet_with_hmac_data(
+		payloads,
+		onion_keys,
+		prng_seed,
+		packet_data_len,
+		|_, _| {},
+	)
+}
 
+/// Builds a routing header while allowing each hop to authenticate additional version-specific data.
+/// The callback runs from the final hop backwards, after that hop's header has been encrypted.
+pub(crate) fn construct_onion_message_packet_with_hmac_data<
+	HD: Writeable,
+	P: Packet<Data = Vec<u8>>,
+>(
+	payloads: Vec<HD>, onion_keys: Vec<OnionKeys>, prng_seed: [u8; 32], packet_data_len: usize,
+	hmac_data: impl FnMut(usize, &mut HmacEngine<Sha256>),
+) -> Result<P, ()> {
+	let mut packet_data = vec![0; packet_data_len];
 	let mut chacha = ChaCha20::new(Key::new(prng_seed), Nonce::new([0; 12]), 0);
 	chacha.apply_keystream(&mut packet_data);
-
-	construct_onion_packet_with_init_noise::<_, _>(payloads, onion_keys, packet_data, None)
+	construct_onion_packet_with_init_noise::<_, _>(
+		payloads,
+		onion_keys,
+		packet_data,
+		None,
+		hmac_data,
+	)
 }
 
 fn construct_onion_packet_with_init_noise<HD: Writeable, P: Packet>(
 	mut payloads: Vec<HD>, onion_keys: Vec<OnionKeys>, mut packet_data: P::Data,
 	associated_data: Option<&PaymentHash>,
+	mut hmac_data: impl FnMut(usize, &mut HmacEngine<Sha256>),
 ) -> Result<P, ()> {
-	if payloads.is_empty() {
+	if payloads.is_empty() || payloads.len() != onion_keys.len() {
 		return Err(());
 	}
 
@@ -933,6 +1013,8 @@ fn construct_onion_packet_with_init_noise<HD: Writeable, P: Packet>(
 		if let Some(associated_data) = associated_data {
 			hmac.input(&associated_data.0[..]);
 		}
+		// Construction runs backwards, so convert to the hop's index in the original route.
+		hmac_data(onion_keys.len() - (i + 1), &mut hmac);
 		hmac_res = Hmac::from_engine(hmac).to_byte_array();
 	}
 

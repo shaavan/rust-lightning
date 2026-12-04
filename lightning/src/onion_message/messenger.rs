@@ -21,8 +21,9 @@ use super::offers::{OffersMessage, OffersMessageHandler};
 use super::packet::OnionMessageContents;
 use super::packet::ParsedOnionMessageContents;
 use super::packet::{
-	ForwardControlTlvsV1, PacketV1, PayloadV1, ReceiveControlTlvsV1, V1_BIG_PACKET_HOP_DATA_LEN,
-	V1_SMALL_PACKET_HOP_DATA_LEN,
+	ForwardControlTlvsV1, PacketV1, PacketV2, PayloadV1, ReceiveControlTlvsV1,
+	V1_BIG_PACKET_HOP_DATA_LEN, V1_SMALL_PACKET_HOP_DATA_LEN, V2_HOP_DATA_PLAINTEXT_LEN,
+	V2_PAYLOAD_LENGTHS, V2_ROUTING_HEADER_LEN,
 };
 use crate::blinded_path::message::{
 	AsyncPaymentsContext, BlindedMessagePath, DNSResolverContext, ForwardTlvs, MessageContext,
@@ -30,6 +31,7 @@ use crate::blinded_path::message::{
 };
 use crate::blinded_path::utils;
 use crate::blinded_path::{IntroductionNode, NodeIdLookUp};
+use crate::crypto::streams::ChaChaPolyWriteAdapter;
 use crate::events::{Event, EventHandler, EventsProvider, ReplayEvent};
 use crate::ln::msgs::{
 	self, BaseMessageHandler, MessageSendEvent, OnionMessage, OnionMessageHandler, OnionMessageV1,
@@ -41,8 +43,9 @@ use crate::sign::{EntropySource, NodeSigner, ReceiveAuthKey, Recipient};
 use crate::types::features::{InitFeatures, NodeFeatures};
 use crate::util::async_poll::{MultiResultFuturePoller, ResultFuture};
 use crate::util::logger::{Logger, WithContext};
-use crate::util::ser::Writeable;
+use crate::util::ser::{BigSize, WithoutLength, Writeable};
 use crate::util::wakers::{Future, Notifier};
+use chacha20_poly1305::chacha20::{ChaCha20, Key, Nonce};
 
 use crate::io;
 use crate::prelude::*;
@@ -999,8 +1002,8 @@ pub enum SendSuccess {
 pub enum SendError {
 	/// Errored computing onion message packet keys.
 	Secp256k1(secp256k1::Error),
-	/// Because implementations such as Eclair will drop onion messages where the message packet
-	/// exceeds 32834 bytes, we refuse to send messages where the packet exceeds this size.
+	/// The payload exceeds the largest supported packet size. OMv1 packets are limited to 32834
+	/// bytes, while OMv2 end-to-end payloads are limited to 64520 bytes including framing and padding.
 	TooBigPacket,
 	/// An OMv2 route is empty, exceeds eight hops, contains a self loop, or immediately returns to
 	/// the previous node. The sender is included when checking loops at the start of the route.
@@ -1254,6 +1257,98 @@ pub fn create_onion_message_v1<
 
 	let message = OnionMessageV1 { blinding_point, onion_routing_packet };
 	Ok((first_node_id, message, first_node_addresses))
+}
+
+/// Constructs an OMv2 packet over sender-selected hops, including the final receiver.
+///
+/// The caller must ensure every hop advertises OMv2 support. This constructor rejects empty routes,
+/// routes longer than eight hops, self loops, and immediate backtracking. It generates independent
+/// path-blinding and onion session secrets, and uses the smallest payload size that fits `contents`.
+/// The final path id is zero, and no reply path is included.
+///
+/// This constructs the packet only; it does not enqueue a wire message or invoke BOLT12 handlers.
+/// Contents must use a TLV type of at least 64. Oversized contents return [`SendError::TooBigPacket`],
+/// serialization errors return [`SendError::InvalidMessage`], and invalid random secret keys return
+/// [`SendError::Secp256k1`].
+pub fn create_onion_message_packet_v2<ES: EntropySource, T: OnionMessageContents>(
+	entropy_source: &ES, secp_ctx: &Secp256k1<secp256k1::All>, sender: PublicKey,
+	hops: &[PublicKey], contents: T,
+) -> Result<PacketV2, SendError> {
+	validate_route_v2(sender, hops.iter())?;
+	if contents.tlv_type() < 64 {
+		return Err(SendError::InvalidMessage);
+	}
+
+	let contents_len = contents.serialized_length();
+	let tlv_len = BigSize(contents.tlv_type())
+		.serialized_length()
+		.checked_add(BigSize(contents_len as u64).serialized_length())
+		.and_then(|len| len.checked_add(contents_len))
+		.ok_or(SendError::TooBigPacket)?;
+	let framed_len = tlv_len.checked_add(2).ok_or(SendError::TooBigPacket)?;
+	let payload_len = V2_PAYLOAD_LENGTHS
+		.iter()
+		.copied()
+		.find(|len| *len >= framed_len)
+		.ok_or(SendError::TooBigPacket)?;
+	let mut e2e_payload = Vec::with_capacity(payload_len);
+	(tlv_len as u16).write(&mut e2e_payload).map_err(|_| SendError::InvalidMessage)?;
+	BigSize(contents.tlv_type()).write(&mut e2e_payload).map_err(|_| SendError::InvalidMessage)?;
+	BigSize(contents_len as u64).write(&mut e2e_payload).map_err(|_| SendError::InvalidMessage)?;
+	contents.write(&mut e2e_payload).map_err(|_| SendError::InvalidMessage)?;
+	if e2e_payload.len() != framed_len {
+		return Err(SendError::InvalidMessage);
+	}
+	e2e_payload.resize(payload_len, 0);
+
+	let path_secret = SecretKey::from_slice(&entropy_source.get_secure_random_bytes())
+		.map_err(SendError::Secp256k1)?;
+	let session_secret = SecretKey::from_slice(&entropy_source.get_secure_random_bytes())
+		.map_err(SendError::Secp256k1)?;
+	let path_keys = utils::construct_blinded_node_keys(secp_ctx, hops, &path_secret);
+	let blinded_nodes = path_keys.iter().map(|keys| keys.blinded_node_id).collect::<Vec<_>>();
+	let (onion_keys, delta_keys): (Vec<_>, Vec<_>) =
+		onion_utils::construct_onion_message_v2_keys(secp_ctx, &blinded_nodes, &session_secret)
+			.into_iter()
+			.unzip();
+
+	let mut encrypted_hop_data = Vec::with_capacity(hops.len());
+	for (index, keys) in path_keys.iter().enumerate() {
+		// A final slot contains a zero path id and zero padding. Forwarding slots carry the next
+		// real node id and its path key, without a TLV stream or a length prefix.
+		let mut plaintext = [0u8; V2_HOP_DATA_PLAINTEXT_LEN];
+		if index + 1 < hops.len() {
+			plaintext[..33].copy_from_slice(&hops[index + 1].serialize());
+			plaintext[33..].copy_from_slice(&path_keys[index + 1].path_key.serialize());
+		}
+		encrypted_hop_data
+			.push(ChaChaPolyWriteAdapter::new(keys.rho, &WithoutLength(&plaintext[..])).encode());
+	}
+	let slots = encrypted_hop_data.iter().map(WithoutLength).collect();
+	let pad_seed = onion_utils::gen_pad_from_shared_secret(&session_secret.secret_bytes());
+	let header: onion_utils::OnionRoutingHeader =
+		onion_utils::construct_onion_message_packet_with_hmac_data(
+			slots,
+			onion_keys,
+			pad_seed,
+			V2_ROUTING_HEADER_LEN,
+			|hop, hmac| {
+				// The authenticator must commit to this hop's encrypted payload, after adding its
+				// delta layer and before adding the preceding hop's layer.
+				ChaCha20::new(Key::new(delta_keys[hop]), Nonce::new([0; 12]), 0)
+					.apply_keystream(&mut e2e_payload);
+				hmac.input(&e2e_payload);
+			},
+		)
+		.map_err(|_| SendError::TooBigPacket)?;
+	Ok(PacketV2 {
+		version: 0,
+		path_key: path_keys[0].path_key,
+		public_key: header.public_key,
+		routing_header: header.data.try_into().expect("OMv2 header has its fixed routing length"),
+		e2e_payload,
+		hmac: header.hmac,
+	})
 }
 
 /// Decode one layer of an incoming [`OnionMessageV1`].
