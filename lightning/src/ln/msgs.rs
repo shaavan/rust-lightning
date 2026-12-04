@@ -2481,13 +2481,13 @@ impl<T: RoutingMessageHandler + ?Sized, R: Deref<Target = T>> RoutingMessageHand
 /// A handler for received [`OnionMessageV1`]s and for providing generated ones to send.
 pub trait OnionMessageHandler: BaseMessageHandler {
 	/// Handle an incoming `onion_message` message from the given peer.
-	fn handle_onion_message(&self, peer_node_id: PublicKey, msg: &OnionMessageV1);
+	fn handle_onion_message_v1(&self, peer_node_id: PublicKey, msg: &OnionMessageV1);
 
 	/// Returns the next pending onion message for the peer with the given node id.
 	///
 	/// Note that onion messages can only be provided upstream via this method and *not* via
 	/// [`BaseMessageHandler::get_and_clear_pending_msg_events`].
-	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessageV1>;
+	fn next_onion_message_v1_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessageV1>;
 
 	/// Performs actions that should happen roughly every ten seconds after startup. Allows handlers
 	/// to drop any buffered onion messages intended for prospective peerst.
@@ -2495,11 +2495,11 @@ pub trait OnionMessageHandler: BaseMessageHandler {
 }
 
 impl<T: OnionMessageHandler + ?Sized, O: Deref<Target = T>> OnionMessageHandler for O {
-	fn handle_onion_message(&self, peer_node_id: PublicKey, msg: &OnionMessageV1) {
-		self.deref().handle_onion_message(peer_node_id, msg)
+	fn handle_onion_message_v1(&self, peer_node_id: PublicKey, msg: &OnionMessageV1) {
+		self.deref().handle_onion_message_v1(peer_node_id, msg)
 	}
-	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessageV1> {
-		self.deref().next_onion_message_for_peer(peer_node_id)
+	fn next_onion_message_v1_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessageV1> {
+		self.deref().next_onion_message_v1_for_peer(peer_node_id)
 	}
 	fn timer_tick_occurred(&self) {
 		self.deref().timer_tick_occurred()

@@ -1,0 +1,7 @@
+# API Updates
+ * OMv1 processing uses `peel_onion_message_v1` and returns `PeeledOnionV1`.
+   `OnionMessageHandler` methods are renamed to `handle_onion_message_v1` and
+   `next_onion_message_v1_for_peer`. Custom handler implementations and callers
+   must use the new names; no compatibility aliases are provided.
+   Packet validation, message delivery, forwarding, and wire encoding remain
+   unchanged.
