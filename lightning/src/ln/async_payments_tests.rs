@@ -726,7 +726,7 @@ fn static_invoice_unknown_required_features() {
 	let invreq_reply_path = offers_tests::extract_invoice_request(&nodes[1], &invreq_om).1;
 	nodes[1]
 		.onion_messenger
-		.send_onion_message(
+		.send_onion_message_v1(
 			ParsedOnionMessageContents::<Infallible>::Offers(OffersMessage::StaticInvoice(
 				static_invoice_unknown_req_features,
 			)),
@@ -2604,7 +2604,7 @@ fn ignore_offer_paths_expiry_too_soon() {
 	// serve_static_invoice message in response.
 	server
 		.onion_messenger
-		.send_onion_message(
+		.send_onion_message_v1(
 			ParsedOnionMessageContents::<Infallible>::AsyncPayments(
 				AsyncPaymentsMessage::OfferPaths(offer_paths_unwrapped),
 			),

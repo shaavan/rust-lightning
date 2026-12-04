@@ -441,7 +441,7 @@ fn one_unblinded_hop() {
 
 	let destination = Destination::Node(nodes[1].node_id);
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
-	nodes[0].messenger.send_onion_message(test_msg, instructions).unwrap();
+	nodes[0].messenger.send_onion_message_v1(test_msg, instructions).unwrap();
 	nodes[1].custom_message_handler.expect_message(TestCustomMessage::Pong);
 	pass_along_path(&nodes);
 }
@@ -457,7 +457,7 @@ fn two_unblinded_hops() {
 		first_node_addresses: Vec::new(),
 	};
 
-	nodes[0].messenger.send_onion_message_using_path(path, test_msg, None).unwrap();
+	nodes[0].messenger.send_onion_message_v1_using_path(path, test_msg, None).unwrap();
 	nodes[2].custom_message_handler.expect_message(TestCustomMessage::Pong);
 	pass_along_path(&nodes);
 }
@@ -476,7 +476,7 @@ fn one_blinded_hop() {
 		BlindedMessagePath::new(&[], node_id, receive_key, context, false, entropy, &secp_ctx);
 	let destination = Destination::BlindedPath(blinded_path);
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
-	nodes[0].messenger.send_onion_message(test_msg, instructions).unwrap();
+	nodes[0].messenger.send_onion_message_v1(test_msg, instructions).unwrap();
 	nodes[1].custom_message_handler.expect_message(TestCustomMessage::Pong);
 	pass_along_path(&nodes);
 }
@@ -500,7 +500,7 @@ fn blinded_path_with_dummy_hops() {
 	assert_eq!(blinded_path.blinded_hops().len(), 6);
 	let destination = Destination::BlindedPath(blinded_path);
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
-	nodes[0].messenger.send_onion_message(test_msg, instructions).unwrap();
+	nodes[0].messenger.send_onion_message_v1(test_msg, instructions).unwrap();
 	nodes[1].custom_message_handler.expect_message(TestCustomMessage::Pong);
 	pass_along_path(&nodes);
 }
@@ -527,7 +527,7 @@ fn two_unblinded_two_blinded() {
 		first_node_addresses: Vec::new(),
 	};
 
-	nodes[0].messenger.send_onion_message_using_path(path, test_msg, None).unwrap();
+	nodes[0].messenger.send_onion_message_v1_using_path(path, test_msg, None).unwrap();
 	nodes[4].custom_message_handler.expect_message(TestCustomMessage::Pong);
 	pass_along_path(&nodes);
 }
@@ -553,7 +553,7 @@ fn three_blinded_hops() {
 	let destination = Destination::BlindedPath(blinded_path);
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
 
-	nodes[0].messenger.send_onion_message(test_msg, instructions).unwrap();
+	nodes[0].messenger.send_onion_message_v1(test_msg, instructions).unwrap();
 	nodes[3].custom_message_handler.expect_message(TestCustomMessage::Pong);
 	pass_along_path(&nodes);
 }
@@ -590,7 +590,7 @@ fn async_response_over_one_blinded_hop() {
 	// 6. Simulate Alice asynchronously responding back to Bob with a response.
 	let (msg, instructions) = response_instruction.unwrap();
 	assert_eq!(
-		nodes[0].messenger.handle_onion_message_response(msg, instructions),
+		nodes[0].messenger.handle_onion_message_v1_response(msg, instructions),
 		Ok(SendSuccess::Buffered),
 	);
 
@@ -628,7 +628,7 @@ fn async_response_with_reply_path_succeeds() {
 
 	let (msg, instructions) = response_instruction.unwrap();
 	assert_eq!(
-		alice.messenger.handle_onion_message_response(msg, instructions),
+		alice.messenger.handle_onion_message_v1_response(msg, instructions),
 		Ok(SendSuccess::Buffered),
 	);
 
@@ -672,7 +672,7 @@ fn async_response_with_reply_path_fails() {
 
 	let (msg, instructions) = response_instruction.unwrap();
 	assert_eq!(
-		alice.messenger.handle_onion_message_response(msg, instructions),
+		alice.messenger.handle_onion_message_v1_response(msg, instructions),
 		Err(SendError::PathNotFound),
 	);
 }
@@ -690,7 +690,8 @@ fn too_big_packet_error() {
 		destination: Destination::Node(hop_node_id),
 		first_node_addresses: Vec::new(),
 	};
-	let err = nodes[0].messenger.send_onion_message_using_path(path, test_msg, None).unwrap_err();
+	let err =
+		nodes[0].messenger.send_onion_message_v1_using_path(path, test_msg, None).unwrap_err();
 	assert_eq!(err, SendError::TooBigPacket);
 }
 
@@ -723,7 +724,7 @@ fn test_blinded_path_padding_for_full_length_path() {
 	let destination = Destination::BlindedPath(blinded_path);
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
 
-	nodes[0].messenger.send_onion_message(test_msg, instructions).unwrap();
+	nodes[0].messenger.send_onion_message_v1(test_msg, instructions).unwrap();
 	nodes[3].custom_message_handler.expect_message(TestCustomMessage::Pong);
 	pass_along_path(&nodes);
 }
@@ -821,7 +822,7 @@ fn we_are_intro_node() {
 	let destination = Destination::BlindedPath(blinded_path);
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
 
-	nodes[0].messenger.send_onion_message(test_msg.clone(), instructions).unwrap();
+	nodes[0].messenger.send_onion_message_v1(test_msg.clone(), instructions).unwrap();
 	nodes[2].custom_message_handler.expect_message(TestCustomMessage::Pong);
 	pass_along_path(&nodes);
 
@@ -840,7 +841,7 @@ fn we_are_intro_node() {
 	let destination = Destination::BlindedPath(blinded_path);
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
 
-	nodes[0].messenger.send_onion_message(test_msg, instructions).unwrap();
+	nodes[0].messenger.send_onion_message_v1(test_msg, instructions).unwrap();
 	nodes[1].custom_message_handler.expect_message(TestCustomMessage::Pong);
 	nodes.remove(2);
 	pass_along_path(&nodes);
@@ -870,7 +871,7 @@ fn malformed_one_hop_reply_path_does_not_panic_when_we_are_intro_node() {
 	);
 
 	let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-		nodes[0].messenger.handle_onion_message_response(
+		nodes[0].messenger.handle_onion_message_v1_response(
 			TestCustomMessage::Pong,
 			Responder::new(malformed_reply_path).respond(),
 		)
@@ -900,7 +901,7 @@ fn invalid_blinded_path_error() {
 	let destination = Destination::BlindedPath(blinded_path);
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
 
-	let err = nodes[0].messenger.send_onion_message(test_msg, instructions).unwrap_err();
+	let err = nodes[0].messenger.send_onion_message_v1(test_msg, instructions).unwrap_err();
 	assert_eq!(err, SendError::TooFewBlindedHops);
 }
 
@@ -931,7 +932,7 @@ fn reply_path() {
 	);
 	nodes[0]
 		.messenger
-		.send_onion_message_using_path(path, test_msg.clone(), Some(reply_path))
+		.send_onion_message_v1_using_path(path, test_msg.clone(), Some(reply_path))
 		.unwrap();
 	nodes[3].custom_message_handler.expect_message(TestCustomMessage::Ping);
 	pass_along_path(&nodes);
@@ -970,7 +971,7 @@ fn reply_path() {
 	);
 	let instructions = MessageSendInstructions::WithSpecifiedReplyPath { destination, reply_path };
 
-	nodes[0].messenger.send_onion_message(test_msg, instructions).unwrap();
+	nodes[0].messenger.send_onion_message_v1(test_msg, instructions).unwrap();
 	nodes[3].custom_message_handler.expect_message(TestCustomMessage::Ping);
 	pass_along_path(&nodes);
 
@@ -1011,7 +1012,7 @@ fn invalid_custom_message_type() {
 	let destination = Destination::Node(nodes[1].node_id);
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
 
-	let err = nodes[0].messenger.send_onion_message(test_msg, instructions).unwrap_err();
+	let err = nodes[0].messenger.send_onion_message_v1(test_msg, instructions).unwrap_err();
 	assert_eq!(err, SendError::InvalidMessage);
 }
 
@@ -1023,9 +1024,9 @@ fn peer_buffer_full() {
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
 
 	for _ in 0..super::messenger::MAX_PER_PEER_BUFFER_SIZE / 1401 + 1 {
-		nodes[0].messenger.send_onion_message(test_msg.clone(), instructions.clone()).unwrap();
+		nodes[0].messenger.send_onion_message_v1(test_msg.clone(), instructions.clone()).unwrap();
 	}
-	let err = nodes[0].messenger.send_onion_message(test_msg, instructions.clone()).unwrap_err();
+	let err = nodes[0].messenger.send_onion_message_v1(test_msg, instructions.clone()).unwrap_err();
 	assert_eq!(err, SendError::BufferFull);
 }
 
@@ -1047,7 +1048,7 @@ fn many_hops() {
 		destination: Destination::Node(nodes[num_nodes - 1].node_id),
 		first_node_addresses: Vec::new(),
 	};
-	nodes[0].messenger.send_onion_message_using_path(path, test_msg, None).unwrap();
+	nodes[0].messenger.send_onion_message_v1_using_path(path, test_msg, None).unwrap();
 	nodes[num_nodes - 1].custom_message_handler.expect_message(TestCustomMessage::Pong);
 	pass_along_path(&nodes);
 }
@@ -1074,7 +1075,7 @@ fn requests_peer_connection_for_buffered_messages() {
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
 
 	// Buffer an onion message for a connected peer
-	nodes[0].messenger.send_onion_message(message.clone(), instructions.clone()).unwrap();
+	nodes[0].messenger.send_onion_message_v1(message.clone(), instructions.clone()).unwrap();
 	assert!(release_events(&nodes[0]).is_empty());
 	assert!(nodes[0].messenger.next_onion_message_for_peer(nodes[1].node_id).is_some());
 	assert!(nodes[0].messenger.next_onion_message_for_peer(nodes[1].node_id).is_none());
@@ -1082,7 +1083,7 @@ fn requests_peer_connection_for_buffered_messages() {
 	// Buffer an onion message for a disconnected peer
 	disconnect_peers(&nodes[0], &nodes[1]);
 	assert!(nodes[0].messenger.next_onion_message_for_peer(nodes[1].node_id).is_none());
-	nodes[0].messenger.send_onion_message(message, instructions).unwrap();
+	nodes[0].messenger.send_onion_message_v1(message, instructions).unwrap();
 
 	// Check that a ConnectionNeeded event for the peer is provided
 	let events = release_events(&nodes[0]);
@@ -1103,7 +1104,7 @@ fn requests_peer_connection_for_buffered_messages() {
 	let message = TestCustomMessage::Ping;
 	let destination = Destination::Node(nodes[2].node_id);
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
-	nodes[0].messenger.send_onion_message(message.clone(), instructions.clone()).unwrap();
+	nodes[0].messenger.send_onion_message_v1(message.clone(), instructions.clone()).unwrap();
 
 	// Check that a ConnectionNeeded event for the peer is provided
 	let events = release_events(&nodes[0]);
@@ -1144,7 +1145,7 @@ fn drops_buffered_messages_waiting_for_peer_connection() {
 
 	// Buffer an onion message for a disconnected peer
 	disconnect_peers(&nodes[0], &nodes[1]);
-	nodes[0].messenger.send_onion_message(message, instructions).unwrap();
+	nodes[0].messenger.send_onion_message_v1(message, instructions).unwrap();
 
 	// Release the event so the timer can start ticking
 	let events = release_events(&nodes[0]);
@@ -1205,7 +1206,7 @@ fn intercept_offline_peer_oms() {
 
 	// Disconnect the peers to ensure we intercept the OM.
 	disconnect_peers(&nodes[1], &nodes[2]);
-	nodes[0].messenger.send_onion_message(message, instructions).unwrap();
+	nodes[0].messenger.send_onion_message_v1(message, instructions).unwrap();
 	let mut final_node_vec = nodes.split_off(2);
 	pass_along_path(&nodes);
 
@@ -1227,8 +1228,10 @@ fn intercept_offline_peer_oms() {
 	// Ensure that we'll refuse to forward the re-injected OM until after the
 	// outbound peer comes back online.
 	let next_node_id = &final_node_vec[0].node_id;
-	let err =
-		nodes[1].messenger.forward_onion_message(onion_message.clone(), next_node_id).unwrap_err();
+	let err = nodes[1]
+		.messenger
+		.forward_onion_message_v1(onion_message.clone(), next_node_id)
+		.unwrap_err();
 	assert_eq!(err, SendError::InvalidFirstHop(final_node_vec[0].node_id));
 
 	connect_peers(&nodes[1], &final_node_vec[0]);
@@ -1241,7 +1244,7 @@ fn intercept_offline_peer_oms() {
 		_ => panic!(),
 	}
 
-	nodes[1].messenger.forward_onion_message(onion_message, &final_node_vec[0].node_id).unwrap();
+	nodes[1].messenger.forward_onion_message_v1(onion_message, &final_node_vec[0].node_id).unwrap();
 	final_node_vec[0].custom_message_handler.expect_message(TestCustomMessage::Pong);
 	pass_along_path(&vec![nodes.remove(1), final_node_vec.remove(0)]);
 }
@@ -1291,7 +1294,7 @@ fn intercept_unknown_scid_oms() {
 	let destination = Destination::BlindedPath(blinded_path);
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
 
-	nodes[0].messenger.send_onion_message(message, instructions).unwrap();
+	nodes[0].messenger.send_onion_message_v1(message, instructions).unwrap();
 	let mut final_node_vec = nodes.split_off(2);
 	pass_along_path(&nodes);
 
@@ -1314,7 +1317,7 @@ fn intercept_unknown_scid_oms() {
 
 	// The user resolves the SCID externally and forwards the intercepted message to the
 	// correct peer.
-	nodes[1].messenger.forward_onion_message(onion_message, &final_node_vec[0].node_id).unwrap();
+	nodes[1].messenger.forward_onion_message_v1(onion_message, &final_node_vec[0].node_id).unwrap();
 	final_node_vec[0].custom_message_handler.expect_message(TestCustomMessage::Pong);
 	pass_along_path(&vec![nodes.remove(1), final_node_vec.remove(0)]);
 }
@@ -1354,7 +1357,7 @@ fn intercept_resolved_scid_offline_peer_oms() {
 	let destination = Destination::BlindedPath(blinded_path);
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
 
-	nodes[0].messenger.send_onion_message(message, instructions).unwrap();
+	nodes[0].messenger.send_onion_message_v1(message, instructions).unwrap();
 	let final_node_vec = nodes.split_off(2);
 	pass_along_path(&nodes);
 

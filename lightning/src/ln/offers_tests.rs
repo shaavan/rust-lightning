@@ -3308,7 +3308,7 @@ fn onion_messages_do_not_probe_private_real_scids() {
 			attacker.keys_manager,
 			&Secp256k1::new(),
 		);
-		attacker.onion_messenger.send_onion_message(
+		attacker.onion_messenger.send_onion_message_v1(
 			OffersMessage::InvoiceError(InvoiceError::from_string("scid probe".into())),
 			MessageSendInstructions::WithoutReplyPath {
 				destination: Destination::BlindedPath(path),
