@@ -204,7 +204,7 @@ mod test {
 
 	struct DirectlyConnectedRouter {}
 	impl MessageRouter for DirectlyConnectedRouter {
-		fn find_path(
+		fn find_path_v1(
 			&self, _sender: PublicKey, _peers: Vec<PublicKey>, destination: Destination,
 		) -> Result<OnionMessagePath, ()> {
 			Ok(OnionMessagePath {
@@ -290,7 +290,7 @@ mod test {
 	fn get_om_init() -> Init {
 		let mut init_msg =
 			Init { features: InitFeatures::empty(), networks: None, remote_network_address: None };
-		init_msg.features.set_onion_messages_optional();
+		init_msg.features.set_onion_messages_v1_optional();
 		init_msg
 	}
 
