@@ -1,0 +1,7 @@
+# API Updates
+ * `create_onion_message_packet_v2` constructs an OMv2 `PacketV2` over up to eight
+   sender-selected hops, with route blinding, fixed routing slots, layered
+   application payload encryption, and per-hop authentication.
+ * `SendError::InvalidRoute` reports OMv2 hop-limit and loop-rule violations.
+   OMv2 wire sending, recipient-provided blinded paths, and reply paths are not
+   part of this packet construction API.

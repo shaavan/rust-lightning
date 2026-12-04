@@ -40,6 +40,16 @@ use core::fmt;
 pub(super) const SMALL_PACKET_HOP_DATA_LEN: usize = 1300;
 pub(super) const BIG_PACKET_HOP_DATA_LEN: usize = 32768;
 
+/// OMv2's routing header has eight slots, including the final receiver's slot.
+pub(super) const MAX_ONION_MESSAGE_V2_HOPS: usize = 8;
+/// Each OMv2 slot holds 82 encrypted hop-data bytes and a 32-byte next-hop HMAC.
+pub(super) const V2_SLOT_LEN: usize = 114;
+/// The fixed routing header bounds forwarding work independently of application payload size.
+pub(super) const V2_ROUTING_HEADER_LEN: usize = MAX_ONION_MESSAGE_V2_HOPS * V2_SLOT_LEN;
+/// These payload sizes include padding and leave room for Lightning's message framing.
+pub(super) const V2_PAYLOAD_LENGTHS: [usize; 9] =
+	[256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 64520];
+
 /// An OMv1 packet containing encrypted hop data for the next peer.
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub struct PacketV1 {
@@ -105,6 +115,36 @@ impl LengthReadable for PacketV1 {
 
 		let hmac = Readable::read(r)?;
 		Ok(PacketV1 { version, public_key, hop_data, hmac })
+	}
+}
+
+/// An OMv2 packet with a fixed routing header and separately encrypted application payload.
+/// The enclosing wire message's type and packet-length fields are not part of this structure.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct PacketV2 {
+	/// The OMv2 packet format version, currently zero.
+	pub version: u8,
+	/// The route-blinding point for the node processing this packet.
+	pub path_key: PublicKey,
+	/// The ephemeral onion key for the node processing this packet.
+	pub public_key: PublicKey,
+	/// Eight fixed-size slots, encrypted with one Sphinx layer per hop.
+	pub routing_header: [u8; V2_ROUTING_HEADER_LEN],
+	/// The size-class-padded application payload, encrypted with one layer per hop.
+	pub e2e_payload: Vec<u8>,
+	/// Authenticates the routing header and end-to-end payload as seen by the current hop.
+	pub hmac: [u8; 32],
+}
+
+impl Writeable for PacketV2 {
+	/// Writes the packet fields in protocol order, without adding enclosing message framing.
+	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+		self.version.write(writer)?;
+		self.path_key.write(writer)?;
+		self.public_key.write(writer)?;
+		writer.write_all(&self.routing_header)?;
+		writer.write_all(&self.e2e_payload)?;
+		self.hmac.write(writer)
 	}
 }
 
