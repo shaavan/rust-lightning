@@ -66,9 +66,9 @@ pub enum Direction {
 }
 
 /// An interface for looking up the node id of a channel counterparty for the purpose of forwarding
-/// an [`OnionMessage`].
+/// an [`OnionMessageV1`].
 ///
-/// [`OnionMessage`]: crate::ln::msgs::OnionMessage
+/// [`OnionMessageV1`]: crate::ln::msgs::OnionMessageV1
 pub trait NodeIdLookUp {
 	/// Returns the node id of the forwarding node's channel counterparty with `short_channel_id`.
 	///

@@ -1105,7 +1105,7 @@ impl<MR: MessageRouter, L: Logger> OffersMessageFlow<MR, L> {
 	/// or [`InvoiceError`].
 	///
 	/// [`InvoiceError`]: crate::offers::invoice_error::InvoiceError
-	/// [`supports_onion_messages`]: crate::types::features::Features::supports_onion_messages
+	/// [`supports_onion_messages_v1`]: crate::types::features::Features::supports_onion_messages_v1
 	pub fn enqueue_invoice_request(
 		&self, invoice_request: InvoiceRequest, payment_id: PaymentId,
 		peers: Vec<MessageForwardNode>,
@@ -1151,7 +1151,7 @@ impl<MR: MessageRouter, L: Logger> OffersMessageFlow<MR, L> {
 	/// to create blinded reply paths
 	///
 	/// [`InvoiceError`]: crate::offers::invoice_error::InvoiceError
-	/// [`supports_onion_messages`]: crate::types::features::Features::supports_onion_messages
+	/// [`supports_onion_messages_v1`]: crate::types::features::Features::supports_onion_messages_v1
 	pub fn enqueue_invoice(
 		&self, invoice: Bolt12Invoice, refund: &Refund, peers: Vec<MessageForwardNode>,
 	) -> Result<(), Bolt12SemanticError> {
@@ -1234,7 +1234,7 @@ impl<MR: MessageRouter, L: Logger> OffersMessageFlow<MR, L> {
 	/// contained within the provided [`StaticInvoice`].
 	///
 	/// [`ReleaseHeldHtlc`]: crate::onion_message::async_payments::ReleaseHeldHtlc
-	/// [`supports_onion_messages`]: crate::types::features::Features::supports_onion_messages
+	/// [`supports_onion_messages_v1`]: crate::types::features::Features::supports_onion_messages_v1
 	pub fn enqueue_held_htlc_available(
 		&self, invoice: &StaticInvoice, reply_path_params: HeldHtlcReplyPath,
 	) -> Result<(), Bolt12SemanticError> {

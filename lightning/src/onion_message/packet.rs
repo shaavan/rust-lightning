@@ -40,9 +40,9 @@ use core::fmt;
 pub(super) const SMALL_PACKET_HOP_DATA_LEN: usize = 1300;
 pub(super) const BIG_PACKET_HOP_DATA_LEN: usize = 32768;
 
-/// Packet of hop data for next peer
+/// An OMv1 packet containing encrypted hop data for the next peer.
 #[derive(Clone, Hash, PartialEq, Eq)]
-pub struct Packet {
+pub struct PacketV1 {
 	/// Bolt 04 version number
 	pub version: u8,
 	/// A random sepc256k1 point, used to build the ECDH shared secret to decrypt hop_data
@@ -58,14 +58,14 @@ pub struct Packet {
 	pub hmac: [u8; 32],
 }
 
-impl onion_utils::Packet for Packet {
+impl onion_utils::Packet for PacketV1 {
 	type Data = Vec<u8>;
-	fn new(public_key: PublicKey, hop_data: Vec<u8>, hmac: [u8; 32]) -> Packet {
+	fn new(public_key: PublicKey, hop_data: Vec<u8>, hmac: [u8; 32]) -> PacketV1 {
 		Self { version: 0, public_key, hop_data, hmac }
 	}
 }
 
-impl fmt::Debug for Packet {
+impl fmt::Debug for PacketV1 {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		f.write_fmt(format_args!(
 			"Onion message packet version {} with hmac {:?}",
@@ -75,7 +75,7 @@ impl fmt::Debug for Packet {
 	}
 }
 
-impl Writeable for Packet {
+impl Writeable for PacketV1 {
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
 		self.version.write(w)?;
 		self.public_key.write(w)?;
@@ -85,7 +85,7 @@ impl Writeable for Packet {
 	}
 }
 
-impl LengthReadable for Packet {
+impl LengthReadable for PacketV1 {
 	fn read_from_fixed_length_buffer<R: LengthLimitedRead>(r: &mut R) -> Result<Self, DecodeError> {
 		const READ_BUFFER_SIZE: usize = 4096;
 		let hop_data_len = r.remaining_bytes().saturating_sub(66) as usize; // 1 (version) + 33 (pubkey) + 32 (HMAC) = 66
@@ -104,7 +104,7 @@ impl LengthReadable for Packet {
 		}
 
 		let hmac = Readable::read(r)?;
-		Ok(Packet { version, public_key, hop_data, hmac })
+		Ok(PacketV1 { version, public_key, hop_data, hmac })
 	}
 }
 
@@ -138,9 +138,9 @@ pub(super) enum Payload<T: OnionMessageContents> {
 	},
 }
 
-/// The contents of an [`OnionMessage`] as read from the wire.
+/// The contents of an [`OnionMessageV1`] as read from the wire.
 ///
-/// [`OnionMessage`]: crate::ln::msgs::OnionMessage
+/// [`OnionMessageV1`]: crate::ln::msgs::OnionMessageV1
 #[derive(Clone, Debug)]
 pub enum ParsedOnionMessageContents<T: OnionMessageContents> {
 	/// A message related to BOLT 12 Offers.

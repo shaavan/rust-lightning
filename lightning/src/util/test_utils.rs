@@ -412,7 +412,7 @@ impl<'a> TestMessageRouter<'a> {
 }
 
 impl<'a> MessageRouter for TestMessageRouter<'a> {
-	fn find_path(
+	fn find_path_v1(
 		&self, sender: PublicKey, peers: Vec<PublicKey>, destination: Destination,
 	) -> Result<OnionMessagePath, ()> {
 		let mut peers = peers;
@@ -424,9 +424,11 @@ impl<'a> MessageRouter for TestMessageRouter<'a> {
 		}
 		match &self.inner {
 			TestMessageRouterInternal::Default(inner) => {
-				inner.find_path(sender, peers, destination)
+				inner.find_path_v1(sender, peers, destination)
 			},
-			TestMessageRouterInternal::NodeId(inner) => inner.find_path(sender, peers, destination),
+			TestMessageRouterInternal::NodeId(inner) => {
+				inner.find_path_v1(sender, peers, destination)
+			},
 		}
 	}
 

@@ -56,7 +56,7 @@ use crate::ln::channelmanager::{PaymentId, RecentPaymentDetails, self};
 use crate::ln::outbound_payment::{Bolt12PaymentError, RecipientOnionFields, Retry};
 use crate::types::features::Bolt12InvoiceFeatures;
 use crate::ln::functional_test_utils::*;
-use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, Init, OnionMessage, OnionMessageHandler};
+use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, Init, OnionMessageV1, OnionMessageHandler};
 use crate::ln::outbound_payment::IDEMPOTENCY_TIMEOUT_TICKS;
 use crate::offers::invoice::Bolt12Invoice;
 use crate::offers::invoice_error::InvoiceError;
@@ -215,7 +215,7 @@ fn claim_bolt12_payment<'a, 'b, 'c>(
 	assert_eq!(inv, Some(PaidBolt12Invoice::Bolt12Invoice(invoice.clone())));
 }
 
-fn extract_offer_nonce<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMessage) -> Nonce {
+fn extract_offer_nonce<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMessageV1) -> Nonce {
 	match node.onion_messenger.peel_onion_message(message) {
 		Ok(PeeledOnion::Offers(_, Some(OffersContext::InvoiceRequest { nonce, payment_metadata: _ }), _)) => nonce,
 		Ok(PeeledOnion::Offers(_, context, _)) => panic!("Unexpected onion message context: {:?}", context),
@@ -231,7 +231,7 @@ fn extract_offer_nonce<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMessa
 /// the [`PaymentId`] for the payment. The payer signing key needed to build a
 /// [`PayerProof`](crate::offers::payer_proof::PayerProof) via
 /// [`PaidBolt12Invoice::prove_payer_derived`] is re-derived from the invoice's own payer metadata.
-fn extract_payer_context<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMessage) -> PaymentId {
+fn extract_payer_context<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMessageV1) -> PaymentId {
 	match node.onion_messenger.peel_onion_message(message) {
 		Ok(PeeledOnion::Offers(_, Some(OffersContext::OutboundPaymentForOffer { payment_id, .. }), _)) => payment_id,
 		Ok(PeeledOnion::Offers(_, context, _)) => panic!("Expected OutboundPaymentForOffer context, got: {:?}", context),
@@ -242,7 +242,7 @@ fn extract_payer_context<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMes
 }
 
 pub(super) fn extract_invoice_request<'a, 'b, 'c>(
-	node: &Node<'a, 'b, 'c>, message: &OnionMessage
+	node: &Node<'a, 'b, 'c>, message: &OnionMessageV1
 ) -> (InvoiceRequest, BlindedMessagePath) {
 	match node.onion_messenger.peel_onion_message(message) {
 		Ok(PeeledOnion::Offers(message, _, reply_path)) => match message {
@@ -257,7 +257,7 @@ pub(super) fn extract_invoice_request<'a, 'b, 'c>(
 	}
 }
 
-fn extract_invoice<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMessage) -> (Bolt12Invoice, BlindedMessagePath) {
+fn extract_invoice<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMessageV1) -> (Bolt12Invoice, BlindedMessagePath) {
 	match node.onion_messenger.peel_onion_message(message) {
 		Ok(PeeledOnion::Offers(message, _, reply_path)) => match message {
 			OffersMessage::InvoiceRequest(invoice_request) => panic!("Unexpected invoice_request: {:?}", invoice_request),
@@ -272,7 +272,7 @@ fn extract_invoice<'a, 'b, 'c>(node: &Node<'a, 'b, 'c>, message: &OnionMessage) 
 }
 
 fn extract_invoice_error<'a, 'b, 'c>(
-	node: &Node<'a, 'b, 'c>, message: &OnionMessage
+	node: &Node<'a, 'b, 'c>, message: &OnionMessageV1
 ) -> InvoiceError {
 	match node.onion_messenger.peel_onion_message(message) {
 		Ok(PeeledOnion::Offers(message, _, _)) => match message {
@@ -521,7 +521,7 @@ fn creates_and_pays_for_offer_using_two_hop_blinded_path() {
 	accept_forward_cfg.accept_forwards_to_priv_channels = true;
 
 	let mut features = channelmanager::provided_init_features(&accept_forward_cfg);
-	features.set_onion_messages_optional();
+	features.set_onion_messages_v1_optional();
 	features.set_route_blinding_optional();
 
 	let chanmon_cfgs = create_chanmon_cfgs(6);
@@ -631,7 +631,7 @@ fn creates_and_pays_for_refund_using_two_hop_blinded_path() {
 	accept_forward_cfg.accept_forwards_to_priv_channels = true;
 
 	let mut features = channelmanager::provided_init_features(&accept_forward_cfg);
-	features.set_onion_messages_optional();
+	features.set_onion_messages_v1_optional();
 	features.set_route_blinding_optional();
 
 	let chanmon_cfgs = create_chanmon_cfgs(6);
@@ -1176,7 +1176,7 @@ fn send_invoice_requests_with_distinct_reply_path() {
 	accept_forward_cfg.accept_forwards_to_priv_channels = true;
 
 	let mut features = channelmanager::provided_init_features(&accept_forward_cfg);
-	features.set_onion_messages_optional();
+	features.set_onion_messages_v1_optional();
 	features.set_route_blinding_optional();
 
 	let chanmon_cfgs = create_chanmon_cfgs(7);
@@ -1260,7 +1260,7 @@ fn send_invoice_for_refund_with_distinct_reply_path() {
 	accept_forward_cfg.accept_forwards_to_priv_channels = true;
 
 	let mut features = channelmanager::provided_init_features(&accept_forward_cfg);
-	features.set_onion_messages_optional();
+	features.set_onion_messages_v1_optional();
 	features.set_route_blinding_optional();
 
 	let chanmon_cfgs = create_chanmon_cfgs(7);
@@ -1634,7 +1634,7 @@ fn fails_authentication_when_handling_invoice_request() {
 	accept_forward_cfg.accept_forwards_to_priv_channels = true;
 
 	let mut features = channelmanager::provided_init_features(&accept_forward_cfg);
-	features.set_onion_messages_optional();
+	features.set_onion_messages_v1_optional();
 	features.set_route_blinding_optional();
 
 	let chanmon_cfgs = create_chanmon_cfgs(6);
@@ -1744,7 +1744,7 @@ fn fails_authentication_when_handling_invoice_for_offer() {
 	accept_forward_cfg.accept_forwards_to_priv_channels = true;
 
 	let mut features = channelmanager::provided_init_features(&accept_forward_cfg);
-	features.set_onion_messages_optional();
+	features.set_onion_messages_v1_optional();
 	features.set_route_blinding_optional();
 
 	let chanmon_cfgs = create_chanmon_cfgs(6);
@@ -1850,7 +1850,7 @@ fn fails_authentication_when_handling_invoice_for_refund() {
 	accept_forward_cfg.accept_forwards_to_priv_channels = true;
 
 	let mut features = channelmanager::provided_init_features(&accept_forward_cfg);
-	features.set_onion_messages_optional();
+	features.set_onion_messages_v1_optional();
 	features.set_route_blinding_optional();
 
 	let chanmon_cfgs = create_chanmon_cfgs(6);
@@ -2010,7 +2010,7 @@ fn fails_creating_refund_or_sending_invoice_without_connected_peers() {
 	accept_forward_cfg.accept_forwards_to_priv_channels = true;
 
 	let mut features = channelmanager::provided_init_features(&accept_forward_cfg);
-	features.set_onion_messages_optional();
+	features.set_onion_messages_v1_optional();
 	features.set_route_blinding_optional();
 
 	let chanmon_cfgs = create_chanmon_cfgs(6);
@@ -2221,7 +2221,7 @@ fn fails_sending_invoice_without_blinded_payment_paths_for_offer() {
 
 	// Clearing route_blinding prevents forming any payment paths since the node is unannounced.
 	let mut features = channelmanager::provided_init_features(&accept_forward_cfg);
-	features.set_onion_messages_optional();
+	features.set_onion_messages_v1_optional();
 	features.clear_route_blinding();
 
 	let chanmon_cfgs = create_chanmon_cfgs(6);
@@ -2295,7 +2295,7 @@ fn fails_sending_invoice_without_blinded_payment_paths_for_refund() {
 
 	// Clearing route_blinding prevents forming any payment paths since the node is unannounced.
 	let mut features = channelmanager::provided_init_features(&accept_forward_cfg);
-	features.set_onion_messages_optional();
+	features.set_onion_messages_v1_optional();
 	features.clear_route_blinding();
 
 	let chanmon_cfgs = create_chanmon_cfgs(6);
@@ -2340,7 +2340,7 @@ fn fails_paying_invoice_more_than_once() {
 	accept_forward_cfg.accept_forwards_to_priv_channels = true;
 
 	let mut features = channelmanager::provided_init_features(&accept_forward_cfg);
-	features.set_onion_messages_optional();
+	features.set_onion_messages_v1_optional();
 	features.set_route_blinding_optional();
 
 	let chanmon_cfgs = create_chanmon_cfgs(6);
@@ -2433,7 +2433,7 @@ fn fails_paying_invoice_with_unknown_required_features() {
 
 	// Clearing route_blinding prevents forming any payment paths since the node is unannounced.
 	let mut features = channelmanager::provided_init_features(&accept_forward_cfg);
-	features.set_onion_messages_optional();
+	features.set_onion_messages_v1_optional();
 	features.set_route_blinding_optional();
 
 	let chanmon_cfgs = create_chanmon_cfgs(6);
@@ -2937,7 +2937,7 @@ fn creates_and_verifies_payer_proof_after_offer_payment() {
 fn get_invoice_via_offer_flow<'a, 'b, 'c>(
 	payee: &Node<'a, 'b, 'c>, payer: &Node<'a, 'b, 'c>,
 	offer: &crate::offers::offer::Offer,
-) -> (Bolt12Invoice, PaymentContext, crate::ln::msgs::OnionMessage) {
+) -> (Bolt12Invoice, PaymentContext, crate::ln::msgs::OnionMessageV1) {
 	let payee_id = payee.node.get_our_node_id();
 	let payer_id = payer.node.get_our_node_id();
 
@@ -3293,7 +3293,7 @@ fn onion_messages_do_not_probe_private_real_scids() {
 	// Both private-channel endpoints are forwarding hops, so a returned onion is an observable
 	// confirmation of the guessed on-chain SCID, without either endpoint's secret or a channel to
 	// the attacker.
-	let probe = |candidate_scid| -> Option<OnionMessage> {
+	let probe = |candidate_scid| -> Option<OnionMessageV1> {
 		let path = BlindedMessagePath::new(
 			&[
 				MessageForwardNode { node_id: victim_id, short_channel_id: Some(candidate_scid) },

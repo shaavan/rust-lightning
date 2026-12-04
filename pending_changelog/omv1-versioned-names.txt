@@ -1,0 +1,8 @@
+# API Updates
+ * OMv1 feature names and methods now explicitly include `V1` or `v1`, and
+   `MessageRouter::find_path` is renamed to `find_path_v1`.
+ * `OnionMessage` and `onion_message::packet::Packet` are renamed to
+   `OnionMessageV1` and `PacketV1`. Message construction functions are renamed to
+   `create_onion_message_v1` and `create_onion_message_v1_resolving_destination`.
+   Callers must use the new names; no compatibility aliases are provided.
+   OMv1 wire encoding and serialized data remain unchanged.

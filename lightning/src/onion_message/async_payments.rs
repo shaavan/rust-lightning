@@ -27,12 +27,12 @@ const INVOICE_PERSISTED_TLV_TYPE: u64 = 75546;
 const HELD_HTLC_AVAILABLE_TLV_TYPE: u64 = 72;
 const RELEASE_HELD_HTLC_TLV_TYPE: u64 = 74;
 
-/// A handler for an [`OnionMessage`] containing an async payments message as its payload.
+/// A handler for an [`OnionMessageV1`] containing an async payments message as its payload.
 ///
 /// The [`AsyncPaymentsContext`]s provided to each method was authenticated by the
 /// [`OnionMessenger`] as coming from a blinded path that we created.
 ///
-/// [`OnionMessage`]: crate::ln::msgs::OnionMessage
+/// [`OnionMessageV1`]: crate::ln::msgs::OnionMessageV1
 /// [`OnionMessenger`]: crate::onion_message::messenger::OnionMessenger
 pub trait AsyncPaymentsMessageHandler {
 	/// Handle an [`OfferPathsRequest`] message. If we are a static invoice server and the message was
@@ -129,9 +129,9 @@ impl<T: AsyncPaymentsMessageHandler + ?Sized, A: Deref<Target = T>> AsyncPayment
 	}
 }
 
-/// Possible async payment messages sent and received via an [`OnionMessage`].
+/// Possible async payment messages sent and received via an [`OnionMessageV1`].
 ///
-/// [`OnionMessage`]: crate::ln::msgs::OnionMessage
+/// [`OnionMessageV1`]: crate::ln::msgs::OnionMessageV1
 #[derive(Clone, Debug)]
 pub enum AsyncPaymentsMessage {
 	/// A request from an async recipient for [`BlindedMessagePath`]s, sent to a static invoice

@@ -295,10 +295,10 @@ impl_ser_tlv_based_enum!(NextMessageHop,
 /// An intermediate node, and possibly a short channel id leading to the next node.
 ///
 /// Note:
-/// [`MessageForwardNode`] must represent a node that supports [`supports_onion_messages`]
+/// [`MessageForwardNode`] must represent a node that supports [`supports_onion_messages_v1`]
 /// in order to be included in valid blinded paths for onion messaging.
 ///
-/// [`supports_onion_messages`]: crate::types::features::Features::supports_onion_messages
+/// [`supports_onion_messages_v1`]: crate::types::features::Features::supports_onion_messages_v1
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct MessageForwardNode {
 	/// This node's pubkey.
