@@ -102,6 +102,15 @@ use bitcoin::Sequence;
 
 use super::test_channel_signer::SignerOp;
 
+/// Extracts an OMv1 message from the unified outbound API for existing OMv1 test flows.
+/// An unexpected wire version is a test failure rather than an empty queue.
+pub fn expect_onion_message_v1(message: msgs::OnionMessage) -> msgs::OnionMessageV1 {
+	match message {
+		msgs::OnionMessage::V1(message) => message,
+		msgs::OnionMessage::V2(_) => panic!("Expected an OMv1 message"),
+	}
+}
+
 pub fn pubkey(byte: u8) -> PublicKey {
 	let secp_ctx = Secp256k1::new();
 	PublicKey::from_secret_key(&secp_ctx, &privkey(byte))

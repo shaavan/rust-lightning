@@ -181,6 +181,7 @@ mod test {
 	use lightning::sign::{KeysManager, NodeSigner, ReceiveAuthKey, Recipient};
 	use lightning::types::features::InitFeatures;
 	use lightning::util::logger::Logger;
+	use lightning::util::test_utils::expect_onion_message_v1;
 
 	use std::sync::Mutex;
 	use std::time::{Duration, Instant, SystemTime};
@@ -335,14 +336,24 @@ mod test {
 			.unwrap();
 		payer.pending_messages.lock().unwrap().extend(messages);
 
-		let query = payer_messenger.next_onion_message_v1_for_peer(resolver_id).unwrap();
+		let query = payer_messenger
+			.next_onion_message_for_peer(resolver_id)
+			.map(expect_onion_message_v1)
+			.unwrap();
 		resolver_messenger.get_om().handle_onion_message_v1(payer_id, &query);
 
-		assert!(resolver_messenger.get_om().next_onion_message_v1_for_peer(payer_id).is_none());
+		assert!(resolver_messenger
+			.get_om()
+			.next_onion_message_for_peer(payer_id)
+			.map(expect_onion_message_v1)
+			.is_none());
 		let start = Instant::now();
 		let response = loop {
 			tokio::time::sleep(Duration::from_millis(10)).await;
-			if let Some(msg) = resolver_messenger.get_om().next_onion_message_v1_for_peer(payer_id)
+			if let Some(msg) = resolver_messenger
+				.get_om()
+				.next_onion_message_for_peer(payer_id)
+				.map(expect_onion_message_v1)
 			{
 				break msg;
 			}
@@ -403,14 +414,24 @@ mod test {
 			.unwrap();
 		payer.pending_messages.lock().unwrap().extend(messages);
 
-		let query = payer_messenger.next_onion_message_v1_for_peer(resolver_id).unwrap();
+		let query = payer_messenger
+			.next_onion_message_for_peer(resolver_id)
+			.map(expect_onion_message_v1)
+			.unwrap();
 		resolver_messenger.get_om().handle_onion_message_v1(payer_id, &query);
 
-		assert!(resolver_messenger.get_om().next_onion_message_v1_for_peer(payer_id).is_none());
+		assert!(resolver_messenger
+			.get_om()
+			.next_onion_message_for_peer(payer_id)
+			.map(expect_onion_message_v1)
+			.is_none());
 		let start = Instant::now();
 		let response = loop {
 			tokio::time::sleep(Duration::from_millis(10)).await;
-			if let Some(msg) = resolver_messenger.get_om().next_onion_message_v1_for_peer(payer_id)
+			if let Some(msg) = resolver_messenger
+				.get_om()
+				.next_onion_message_for_peer(payer_id)
+				.map(expect_onion_message_v1)
 			{
 				break msg;
 			}
@@ -489,7 +510,10 @@ mod test {
 			.unwrap();
 		payer.pending_messages.lock().unwrap().extend(messages);
 
-		let query = payer_messenger.next_onion_message_v1_for_peer(resolver_id).unwrap();
+		let query = payer_messenger
+			.next_onion_message_for_peer(resolver_id)
+			.map(expect_onion_message_v1)
+			.unwrap();
 		resolver_messenger.handle_onion_message_v1(payer_id, &query);
 
 		let start = Instant::now();

@@ -48,7 +48,7 @@ pub(super) const V2_SLOT_LEN: usize = 66 + 16 + 32;
 /// The fixed routing header bounds forwarding work independently of application payload size.
 pub(super) const V2_ROUTING_HEADER_LEN: usize = MAX_ONION_MESSAGE_V2_HOPS * V2_SLOT_LEN;
 /// These payload sizes include padding and leave room for Lightning's message framing.
-pub(super) const V2_PAYLOAD_LENGTHS: [usize; 9] =
+pub(crate) const V2_PAYLOAD_LENGTHS: [usize; 9] =
 	[256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 64520];
 
 /// An OMv1 packet containing encrypted hop data for the next peer.

@@ -802,6 +802,49 @@ impl From<AccountableBool<bool>> for bool {
 	}
 }
 
+/// An outbound onion message, with its wire version selected explicitly.
+/// This wrapper does not add a discriminator to the encoded message; each variant uses its own
+/// Lightning message type and encoding.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub enum OnionMessage {
+	/// A version 1 onion message.
+	V1(OnionMessageV1),
+	/// A version 2 onion message. Boxing keeps its fixed routing header from enlarging OMv1 queues.
+	V2(Box<OnionMessageV2>),
+}
+
+impl OnionMessage {
+	/// Counts the complete wire-message body against shared outbound buffer limits.
+	pub(crate) fn serialized_length(&self) -> usize {
+		match self {
+			Self::V1(message) => message.serialized_length(),
+			Self::V2(message) => message.serialized_length(),
+		}
+	}
+
+	/// Checks the peer's negotiated support for this message's wire version.
+	pub(crate) fn supported_by(&self, features: &InitFeatures) -> bool {
+		match self {
+			Self::V1(_) => features.supports_onion_messages_v1(),
+			Self::V2(_) => features.supports_onion_messages_v2(),
+		}
+	}
+}
+
+impl From<OnionMessageV1> for OnionMessage {
+	/// Selects OMv1 encoding for an outbound message.
+	fn from(message: OnionMessageV1) -> Self {
+		Self::V1(message)
+	}
+}
+
+impl From<OnionMessageV2> for OnionMessage {
+	/// Selects OMv2 encoding for an outbound message.
+	fn from(message: OnionMessageV2) -> Self {
+		Self::V2(Box::new(message))
+	}
+}
+
 /// An [`onion message`] to be sent to or received from a peer.
 ///
 /// [`onion message`]: https://github.com/lightning/bolts/blob/master/04-onion-routing.md#onion-messages
@@ -811,6 +854,14 @@ pub struct OnionMessageV1 {
 	pub blinding_point: PublicKey,
 	/// The full onion packet including hop data, pubkey, and hmac
 	pub onion_routing_packet: onion_message::packet::PacketV1,
+}
+
+/// An OMv2 wire message containing a packet with an embedded route-blinding point.
+/// The message body is a two-byte packet length followed by the packet bytes.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct OnionMessageV2 {
+	/// The complete OMv2 packet, including its routing header and end-to-end payload.
+	pub onion_routing_packet: onion_message::packet::PacketV2,
 }
 
 /// An [`update_fulfill_htlc`] message to be sent to or received from a peer.
@@ -2478,16 +2529,18 @@ impl<T: RoutingMessageHandler + ?Sized, R: Deref<Target = T>> RoutingMessageHand
 	}
 }
 
-/// A handler for received [`OnionMessageV1`]s and for providing generated ones to send.
+/// A handler for received onion messages and for providing generated [`OnionMessageV1`]s and
+/// [`OnionMessageV2`]s to send.
 pub trait OnionMessageHandler: BaseMessageHandler {
 	/// Handle an incoming `onion_message` message from the given peer.
 	fn handle_onion_message_v1(&self, peer_node_id: PublicKey, msg: &OnionMessageV1);
 
-	/// Returns the next pending onion message for the peer with the given node id.
+	/// Returns the oldest outbound onion message for the given peer, or `None` if none are queued.
+	/// The returned variant identifies the wire version, preserving queue order across versions.
 	///
-	/// Note that onion messages can only be provided upstream via this method and *not* via
+	/// Onion messages are provided upstream through this method, not through
 	/// [`BaseMessageHandler::get_and_clear_pending_msg_events`].
-	fn next_onion_message_v1_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessageV1>;
+	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessage>;
 
 	/// Performs actions that should happen roughly every ten seconds after startup. Allows handlers
 	/// to drop any buffered onion messages intended for prospective peerst.
@@ -2498,8 +2551,8 @@ impl<T: OnionMessageHandler + ?Sized, O: Deref<Target = T>> OnionMessageHandler 
 	fn handle_onion_message_v1(&self, peer_node_id: PublicKey, msg: &OnionMessageV1) {
 		self.deref().handle_onion_message_v1(peer_node_id, msg)
 	}
-	fn next_onion_message_v1_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessageV1> {
-		self.deref().next_onion_message_v1_for_peer(peer_node_id)
+	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessage> {
+		self.deref().next_onion_message_for_peer(peer_node_id)
 	}
 	fn timer_tick_occurred(&self) {
 		self.deref().timer_tick_occurred()
@@ -3586,6 +3639,21 @@ impl Writeable for OnionMessageV1 {
 		(onion_packet_len as u16).write(w)?;
 		self.onion_routing_packet.write(w)?;
 		Ok(())
+	}
+}
+
+impl Writeable for OnionMessageV2 {
+	/// Writes the bounded packet length and packet, excluding the Lightning message type.
+	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+		let packet = &self.onion_routing_packet;
+		if packet.version != 0
+			|| !onion_message::packet::V2_PAYLOAD_LENGTHS.contains(&packet.e2e_payload.len())
+		{
+			return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid OMv2 packet framing"));
+		}
+		// Allowed payload sizes bound the whole Lightning message to 65535 bytes.
+		(packet.serialized_length() as u16).write(writer)?;
+		packet.write(writer)
 	}
 }
 

@@ -1,0 +1,9 @@
+# API Updates
+ * `OnionMessenger::send_onion_message_v2` sends application contents to a node id
+   over a sender-selected OMv2 route. Messages share outbound buffer accounting
+   and connection handling with OMv1, and are only dispatched to supporting peers.
+ * `OnionMessageV2` encodes the OMv2 wire message (type 515).
+   `OnionMessageHandler::next_onion_message_for_peer` returns the oldest outgoing
+   message as `OnionMessage::V1` or `OnionMessage::V2`, preserving FIFO order across
+   versions. It replaces the version-specific dequeue methods. Custom handlers
+   and dispatchers must use the unified method and handle the version enum.

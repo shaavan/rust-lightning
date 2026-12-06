@@ -36,6 +36,7 @@ use crate::types::payment::PaymentSecret;
 use crate::util::errors::APIError;
 use crate::util::ser::Writeable;
 use crate::util::test_utils;
+use crate::util::test_utils::expect_onion_message_v1;
 use bitcoin::secp256k1::{PublicKey, Secp256k1};
 
 // 3+32 (payload length and HMAC) + 2+8 (amt_to_forward) +
@@ -563,13 +564,15 @@ fn bolt12_invoice_too_large_blinded_paths() {
 		.unwrap();
 	let invreq_om = nodes[0]
 		.onion_messenger
-		.next_onion_message_v1_for_peer(nodes[1].node.get_our_node_id())
+		.next_onion_message_for_peer(nodes[1].node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	nodes[1].onion_messenger.handle_onion_message_v1(nodes[0].node.get_our_node_id(), &invreq_om);
 
 	let invoice_om = nodes[1]
 		.onion_messenger
-		.next_onion_message_v1_for_peer(nodes[0].node.get_our_node_id())
+		.next_onion_message_for_peer(nodes[0].node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	nodes[0].onion_messenger.handle_onion_message_v1(nodes[1].node.get_our_node_id(), &invoice_om);
 	// TODO: assert on the invoice error once we support replying to invoice OMs with failure info

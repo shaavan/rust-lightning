@@ -33,7 +33,8 @@ use crate::blinded_path::{IntroductionNode, NodeIdLookUp};
 use crate::crypto::streams::ChaChaPolyWriteAdapter;
 use crate::events::{Event, EventHandler, EventsProvider, ReplayEvent};
 use crate::ln::msgs::{
-	self, BaseMessageHandler, MessageSendEvent, OnionMessageHandler, OnionMessageV1, SocketAddress,
+	self, BaseMessageHandler, MessageSendEvent, OnionMessage, OnionMessageHandler, OnionMessageV1,
+	OnionMessageV2, SocketAddress,
 };
 use crate::ln::onion_utils;
 use crate::routing::gossip::{NetworkGraph, NodeId, ReadOnlyNetworkGraph};
@@ -284,14 +285,12 @@ pub struct OnionMessenger<
 	event_notifier: Notifier,
 }
 
-/// [`OnionMessageV1`]s buffered to be sent.
+/// OMv1 and OMv2 messages buffered for a connected peer or a pending connection.
 enum OnionMessageRecipient {
-	/// Messages for a node connected as a peer.
-	ConnectedPeer(VecDeque<OnionMessageV1>, InitFeatures),
-
-	/// Messages for a node that is not yet connected, which are dropped after [`MAX_TIMER_TICKS`]
-	/// and tracked here.
-	PendingConnection(VecDeque<OnionMessageV1>, Option<Vec<SocketAddress>>, usize),
+	/// Messages for a node connected as a peer, along with its negotiated features.
+	ConnectedPeer(VecDeque<OnionMessage>, InitFeatures),
+	/// Messages awaiting connection, which expire after [`MAX_TIMER_TICKS`].
+	PendingConnection(VecDeque<OnionMessage>, Option<Vec<SocketAddress>>, usize),
 }
 
 impl OnionMessageRecipient {
@@ -299,58 +298,59 @@ impl OnionMessageRecipient {
 		Self::PendingConnection(VecDeque::new(), Some(addresses), 0)
 	}
 
-	fn pending_messages(&self) -> &VecDeque<OnionMessageV1> {
+	fn pending_messages(&self) -> &VecDeque<OnionMessage> {
 		match self {
-			OnionMessageRecipient::ConnectedPeer(pending_messages, _) => pending_messages,
-			OnionMessageRecipient::PendingConnection(pending_messages, _, _) => pending_messages,
+			Self::ConnectedPeer(messages, _) | Self::PendingConnection(messages, _, _) => messages,
 		}
 	}
 
-	fn enqueue_message(&mut self, message: OnionMessageV1) {
-		let pending_messages = match self {
-			OnionMessageRecipient::ConnectedPeer(pending_messages, _) => pending_messages,
-			OnionMessageRecipient::PendingConnection(pending_messages, _, _) => pending_messages,
+	fn enqueue_message(&mut self, message: OnionMessage) {
+		let messages = match self {
+			Self::ConnectedPeer(messages, _) | Self::PendingConnection(messages, _, _) => messages,
 		};
-
-		pending_messages.push_back(message);
+		messages.push_back(message);
 	}
 
-	fn dequeue_message(&mut self) -> Option<OnionMessageV1> {
-		let pending_messages = match self {
-			OnionMessageRecipient::ConnectedPeer(pending_messages, _) => pending_messages,
-			OnionMessageRecipient::PendingConnection(pending_messages, _, _) => {
+	/// Removes the oldest outgoing message, preserving FIFO order across both wire versions.
+	fn dequeue_message(&mut self) -> Option<OnionMessage> {
+		let messages = match self {
+			Self::ConnectedPeer(messages, _) => messages,
+			Self::PendingConnection(messages, _, _) => {
 				debug_assert!(false);
-				pending_messages
+				messages
 			},
 		};
-
-		pending_messages.pop_front()
+		messages.pop_front()
 	}
 
 	#[cfg(test)]
 	fn release_pending_messages(&mut self) -> VecDeque<OnionMessageV1> {
-		let pending_messages = match self {
-			OnionMessageRecipient::ConnectedPeer(pending_messages, _) => pending_messages,
-			OnionMessageRecipient::PendingConnection(pending_messages, _, _) => pending_messages,
+		let messages = match self {
+			Self::ConnectedPeer(messages, _) | Self::PendingConnection(messages, _, _) => messages,
 		};
-
-		core::mem::take(pending_messages)
+		// Existing OMv1 test callers release their messages without discarding queued OMv2 traffic.
+		let mut released = VecDeque::new();
+		for message in core::mem::take(messages) {
+			match message {
+				OnionMessage::V1(message) => released.push_back(message),
+				message @ OnionMessage::V2(_) => messages.push_back(message),
+			}
+		}
+		released
 	}
 
-	/// Records negotiated features and retains queued messages only when the peer supports OMv1.
+	/// Records negotiated features and retains only messages using a supported wire version.
 	fn mark_connected(&mut self, features: InitFeatures) {
-		let mut pending_messages = match self {
+		let mut messages = match self {
 			Self::ConnectedPeer(messages, _) | Self::PendingConnection(messages, _, _) => {
 				core::mem::take(messages)
 			},
 		};
-		if !features.supports_onion_messages_v1() {
-			pending_messages.clear();
-		}
-		*self = Self::ConnectedPeer(pending_messages, features);
+		messages.retain(|message| message.supported_by(&features));
+		*self = Self::ConnectedPeer(messages, features);
 	}
 
-	/// Whether this recipient is connected and supports the OMv1 messages held in its queue.
+	/// Whether this recipient is connected and supports OMv1 messages.
 	fn supports_onion_messages_v1(&self) -> bool {
 		match self {
 			Self::ConnectedPeer(_, features) => features.supports_onion_messages_v1(),
@@ -983,10 +983,10 @@ impl Destination {
 #[derive(Clone, Hash, Debug, PartialEq, Eq)]
 pub enum SendSuccess {
 	/// The message was buffered and will be sent once it is processed by
-	/// [`OnionMessageHandler::next_onion_message_v1_for_peer`].
+	/// [`OnionMessageHandler::next_onion_message_for_peer`].
 	Buffered,
 	/// The message was buffered and will be sent once the node is connected as a peer and it is
-	/// processed by [`OnionMessageHandler::next_onion_message_v1_for_peer`].
+	/// processed by [`OnionMessageHandler::next_onion_message_for_peer`].
 	BufferedAwaitingConnection(PublicKey),
 }
 
@@ -1006,7 +1006,8 @@ pub enum SendError {
 	/// The provided [`Destination`] was an invalid [`BlindedMessagePath`] due to not having any
 	/// blinded hops.
 	TooFewBlindedHops,
-	/// The first hop is not a peer and doesn't have a known [`SocketAddress`].
+	/// The next hop is unavailable for forwarding, or a connected first hop does not support
+	/// the message's onion-message version.
 	InvalidFirstHop(PublicKey),
 	/// Indicates that a path could not be found by the [`MessageRouter`].
 	///
@@ -1798,6 +1799,39 @@ impl<
 		result
 	}
 
+	/// Sends application contents to a node id over an OMv2 route selected by the message router.
+	///
+	/// The route must support OMv2 at every hop. No recipient-provided blinded path or reply path
+	/// is used. If the first hop needs a connection, the message is buffered and a
+	/// [`Event::ConnectionNeeded`] is generated. Queued messages expire if connection is delayed,
+	/// and are discarded if the peer connects without advertising OMv2 support.
+	///
+	/// Returns the construction, routing, or buffering error if the message cannot be queued.
+	pub fn send_onion_message_v2<T: OnionMessageContents>(
+		&self, contents: T, destination: PublicKey,
+	) -> Result<SendSuccess, SendError> {
+		let path = self.find_path_v2(destination)?;
+		let sender = self
+			.node_signer
+			.get_node_id(Recipient::Node)
+			.map_err(|_| SendError::GetNodeIdFailed)?;
+		let first_node = path.first_node().ok_or(SendError::PathNotFound)?;
+		let mut hops = path.intermediate_nodes;
+		hops.push(destination);
+		let packet = create_onion_message_packet_v2(
+			&self.entropy_source,
+			&self.secp_ctx,
+			sender,
+			&hops,
+			contents,
+		)?;
+		self.enqueue_outbound_onion_message(
+			OnionMessageV2 { onion_routing_packet: packet }.into(),
+			first_node,
+			path.first_node_addresses,
+		)
+	}
+
 	fn find_path_v1(&self, destination: Destination) -> Result<OnionMessagePath, SendError> {
 		let sender = self
 			.node_signer
@@ -1908,6 +1942,13 @@ impl<
 		&self, onion_message: OnionMessageV1, first_node_id: PublicKey,
 		addresses: Vec<SocketAddress>,
 	) -> Result<SendSuccess, SendError> {
+		self.enqueue_outbound_onion_message(onion_message.into(), first_node_id, addresses)
+	}
+
+	/// Buffers either wire version, checking negotiated support before using an existing connection.
+	fn enqueue_outbound_onion_message(
+		&self, onion_message: OnionMessage, first_node_id: PublicKey, addresses: Vec<SocketAddress>,
+	) -> Result<SendSuccess, SendError> {
 		let mut message_recipients = self.message_recipients.lock().unwrap();
 		if outbound_buffer_full(&first_node_id, &message_recipients) {
 			return Err(SendError::BufferFull);
@@ -1922,12 +1963,12 @@ impl<
 			},
 			hash_map::Entry::Occupied(mut e) => {
 				if let OnionMessageRecipient::ConnectedPeer(_, features) = e.get() {
-					if !features.supports_onion_messages_v1() {
+					if !onion_message.supported_by(features) {
 						return Err(SendError::InvalidFirstHop(first_node_id));
 					}
 				}
 				e.get_mut().enqueue_message(onion_message);
-				if e.get().supports_onion_messages_v1() {
+				if matches!(e.get(), OnionMessageRecipient::ConnectedPeer(..)) {
 					Ok(SendSuccess::Buffered)
 				} else {
 					Ok(SendSuccess::BufferedAwaitingConnection(first_node_id))
@@ -1985,7 +2026,7 @@ impl<
 
 		match message_recipients.entry(next_node_id) {
 			hash_map::Entry::Occupied(mut e) if e.get().supports_onion_messages_v1() => {
-				e.get_mut().enqueue_message(onion_message);
+				e.get_mut().enqueue_message(onion_message.into());
 				log_trace!(
 					self.logger,
 					"Forwarding an onion message to peer {} {}",
@@ -2037,7 +2078,7 @@ impl<
 
 		match message_recipients.entry(*peer_node_id) {
 			hash_map::Entry::Occupied(mut e) if e.get().supports_onion_messages_v1() => {
-				e.get_mut().enqueue_message(message);
+				e.get_mut().enqueue_message(message.into());
 				Ok(())
 			},
 			_ => Err(SendError::InvalidFirstHop(*peer_node_id)),
@@ -2640,11 +2681,13 @@ impl<
 	// Before returning any messages to send for the peer, this method will see if any messages were
 	// enqueued in the handler by users, find a path to the corresponding blinded path's introduction
 	// node, and then enqueue the message for sending to the first peer in the full path.
-	fn next_onion_message_v1_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessageV1> {
+	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessage> {
 		self.enqueue_messages_from_handlers();
-
-		let mut message_recipients = self.message_recipients.lock().unwrap();
-		message_recipients.get_mut(&peer_node_id).and_then(|buffer| buffer.dequeue_message())
+		self.message_recipients
+			.lock()
+			.unwrap()
+			.get_mut(&peer_node_id)
+			.and_then(|buffer| buffer.dequeue_message())
 	}
 }
 

@@ -223,9 +223,7 @@ impl RoutingMessageHandler for IgnoringMessageHandler {
 
 impl OnionMessageHandler for IgnoringMessageHandler {
 	fn handle_onion_message_v1(&self, _their_node_id: PublicKey, _msg: &msgs::OnionMessageV1) {}
-	fn next_onion_message_v1_for_peer(
-		&self, _peer_node_id: PublicKey,
-	) -> Option<msgs::OnionMessageV1> {
+	fn next_onion_message_for_peer(&self, _peer_node_id: PublicKey) -> Option<msgs::OnionMessage> {
 		None
 	}
 	fn timer_tick_occurred(&self) {}
@@ -1576,12 +1574,26 @@ impl<
 			if peer.should_buffer_onion_message() {
 				if let Some((peer_node_id, _)) = peer.their_node_id {
 					let handler = &self.message_handler.onion_message_handler;
-					if let Some(next_onion_message) =
-						handler.next_onion_message_v1_for_peer(peer_node_id)
-					{
-						let msg = Message::OnionMessageV1(next_onion_message);
-						// OMs are delivered on a best-effort basis, drop if unsendable.
-						let _ = self.enqueue_message(peer, msg);
+					if let Some(message) = handler.next_onion_message_for_peer(peer_node_id) {
+						let message =
+							match message {
+								msgs::OnionMessage::V1(message) => {
+									Some(Message::OnionMessageV1(message))
+								},
+								msgs::OnionMessage::V2(message) => {
+									if peer.their_features.as_ref().map_or(false, |features| {
+										features.supports_onion_messages_v2()
+									}) {
+										Some(Message::OnionMessageV2(*message))
+									} else {
+										None
+									}
+								},
+							};
+						if let Some(message) = message {
+							// OMs are delivered on a best-effort basis, drop if unsendable.
+							let _ = self.enqueue_message(peer, message);
+						}
 					}
 				}
 			}
@@ -2711,6 +2723,9 @@ impl<
 				let onion_message_handler = &self.message_handler.onion_message_handler;
 				onion_message_handler.handle_onion_message_v1(their_node_id, &msg);
 			},
+
+			// This variant is used for outbound encoding; OMv2 packet reception is not enabled.
+			Message::OnionMessageV2(_) => {},
 
 			// Unknown messages:
 			Message::Unknown(type_id) if message.is_even() => {
