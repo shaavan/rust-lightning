@@ -55,6 +55,8 @@
 //!   (see [BOLT-2](https://github.com/lightning/bolts/blob/master/02-peer-protocol.md#closing-negotiation-closing_complete-and-closing_sig) for more information).
 //! - `OnionMessagesV1` - requires/supports forwarding onion messages
 //!   (see [BOLT-4](https://github.com/lightning/bolts/blob/master/04-onion-routing.md#onion-messages) for more information).
+//! - `OnionMessagesV2` - requires/supports forwarding version 2 onion messages
+//!   (see [OMv2 proposal](https://github.com/lightning/bolts/pull/1367)).
 //! - `ChannelType` - node supports the channel_type field in open/accept
 //!   (see [BOLT-2](https://github.com/lightning/bolts/blob/master/02-peer-protocol.md) for more information).
 //! - `SCIDPrivacy` - supply channel aliases for routing
@@ -173,8 +175,10 @@ mod sealed {
 			ZeroConf,
 			// Byte 7
 			Trampoline | SimpleClose | Splice,
-			// Byte 8 - 9
-			,,
+			// Byte 8
+			OnionMessagesV2,
+			// Byte 9
+			,
 			// Byte 10
 			Taproot,
 			// Byte 11 - 18
@@ -202,8 +206,10 @@ mod sealed {
 			ZeroConf | Keysend,
 			// Byte 7
 			Trampoline | SimpleClose | Splice,
-			// Byte 8 - 9
-			,,
+			// Byte 8
+			OnionMessagesV2,
+			// Byte 9
+			,
 			// Byte 10
 			Taproot,
 			// Byte 11 - 18
@@ -725,10 +731,21 @@ mod sealed {
 		supports_splicing,
 		requires_splicing
 	);
-	// By default, allocate enough bytes to cover up to Splice. Update this as new features are
+	define_feature!(
+		65,
+		OnionMessagesV2,
+		[InitContext, NodeContext],
+		"Feature flags for `option_onion_messages_v2`.",
+		set_onion_messages_v2_optional,
+		set_onion_messages_v2_required,
+		clear_onion_messages_v2,
+		supports_onion_messages_v2,
+		requires_onion_messages_v2
+	);
+	// By default, allocate enough bytes to cover up to OnionMessagesV2. Update this as new features are
 	// added which we expect to appear commonly across contexts, letting the flags held inline grow
 	// rather than allocating for them.
-	pub(super) const MIN_FEATURES_ALLOCATION_BYTES: usize = 63_usize.div_ceil(8);
+	pub(super) const MIN_FEATURES_ALLOCATION_BYTES: usize = 65_usize.div_ceil(8);
 	define_feature!(
 		141, // The BOLTs PR used feature bit 40/41, so this staging bit was assigned +100
 		AnchorZeroFeeCommitmentsStaging,
