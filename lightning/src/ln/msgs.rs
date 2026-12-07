@@ -806,11 +806,11 @@ impl From<AccountableBool<bool>> for bool {
 ///
 /// [`onion message`]: https://github.com/lightning/bolts/blob/master/04-onion-routing.md#onion-messages
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub struct OnionMessage {
+pub struct OnionMessageV1 {
 	/// Used in decrypting the onion packet's payload.
 	pub blinding_point: PublicKey,
 	/// The full onion packet including hop data, pubkey, and hmac
-	pub onion_routing_packet: onion_message::packet::Packet,
+	pub onion_routing_packet: onion_message::packet::PacketV1,
 }
 
 /// An [`update_fulfill_htlc`] message to be sent to or received from a peer.
@@ -2478,16 +2478,16 @@ impl<T: RoutingMessageHandler + ?Sized, R: Deref<Target = T>> RoutingMessageHand
 	}
 }
 
-/// A handler for received [`OnionMessage`]s and for providing generated ones to send.
+/// A handler for received [`OnionMessageV1`]s and for providing generated ones to send.
 pub trait OnionMessageHandler: BaseMessageHandler {
 	/// Handle an incoming `onion_message` message from the given peer.
-	fn handle_onion_message(&self, peer_node_id: PublicKey, msg: &OnionMessage);
+	fn handle_onion_message(&self, peer_node_id: PublicKey, msg: &OnionMessageV1);
 
 	/// Returns the next pending onion message for the peer with the given node id.
 	///
 	/// Note that onion messages can only be provided upstream via this method and *not* via
 	/// [`BaseMessageHandler::get_and_clear_pending_msg_events`].
-	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessage>;
+	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessageV1>;
 
 	/// Performs actions that should happen roughly every ten seconds after startup. Allows handlers
 	/// to drop any buffered onion messages intended for prospective peerst.
@@ -2495,10 +2495,10 @@ pub trait OnionMessageHandler: BaseMessageHandler {
 }
 
 impl<T: OnionMessageHandler + ?Sized, O: Deref<Target = T>> OnionMessageHandler for O {
-	fn handle_onion_message(&self, peer_node_id: PublicKey, msg: &OnionMessage) {
+	fn handle_onion_message(&self, peer_node_id: PublicKey, msg: &OnionMessageV1) {
 		self.deref().handle_onion_message(peer_node_id, msg)
 	}
-	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessage> {
+	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessageV1> {
 		self.deref().next_onion_message_for_peer(peer_node_id)
 	}
 	fn timer_tick_occurred(&self) {
@@ -3566,20 +3566,20 @@ impl_writeable_msg!(UpdateAddHTLC, {
 	(106823, accountable, (option, encoding: (bool, AccountableBool))),
 });
 
-impl LengthReadable for OnionMessage {
+impl LengthReadable for OnionMessageV1 {
 	fn read_from_fixed_length_buffer<R: LengthLimitedRead>(r: &mut R) -> Result<Self, DecodeError> {
 		let blinding_point: PublicKey = Readable::read(r)?;
 		let len: u16 = Readable::read(r)?;
 		let mut packet_reader = FixedLengthReader::new(r, len as u64);
-		let onion_routing_packet: onion_message::packet::Packet =
-			<onion_message::packet::Packet as LengthReadable>::read_from_fixed_length_buffer(
+		let onion_routing_packet: onion_message::packet::PacketV1 =
+			<onion_message::packet::PacketV1 as LengthReadable>::read_from_fixed_length_buffer(
 				&mut packet_reader,
 			)?;
 		Ok(Self { blinding_point, onion_routing_packet })
 	}
 }
 
-impl Writeable for OnionMessage {
+impl Writeable for OnionMessageV1 {
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
 		self.blinding_point.write(w)?;
 		let onion_packet_len = self.onion_routing_packet.serialized_length();

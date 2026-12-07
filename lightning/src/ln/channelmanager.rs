@@ -16329,7 +16329,7 @@ impl<
 
 			let peer_chans = &channel_list[start..end];
 			if peer_chans.iter().any(|chan| chan.is_usable)
-				&& peer_chans.iter().any(|c| c.counterparty.features.supports_onion_messages())
+				&& peer_chans.iter().any(|c| c.counterparty.features.supports_onion_messages_v1())
 			{
 				res.push(MessageForwardNode {
 					node_id: peer_chans[0].counterparty.node_id,
@@ -16357,7 +16357,7 @@ impl<
 			.iter()
 			.map(|(node_id, peer_state)| (node_id, peer_state.lock().unwrap()))
 			.filter(|(_, peer)| peer.is_connected)
-			.filter(|(_, peer)| peer.latest_features.supports_onion_messages())
+			.filter(|(_, peer)| peer.latest_features.supports_onion_messages_v1())
 			.map(|(node_id, peer)| MessageForwardNode {
 				node_id: *node_id,
 				short_channel_id: peer

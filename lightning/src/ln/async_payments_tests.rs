@@ -76,8 +76,8 @@ struct StaticInvoiceServerFlowResult {
 	invoice_request_path: BlindedMessagePath,
 
 	// Returning messages that were sent along the way allows us to test handling duplicate messages.
-	offer_paths_request: msgs::OnionMessage,
-	static_invoice_persisted_message: msgs::OnionMessage,
+	offer_paths_request: msgs::OnionMessageV1,
+	static_invoice_persisted_message: msgs::OnionMessageV1,
 }
 
 // Go through the flow of interactively building a `StaticInvoice`, returning the
@@ -87,7 +87,7 @@ struct StaticInvoiceServerFlowResult {
 // Returns (offer_paths_req, serve_static_invoice)
 fn invoice_flow_up_to_send_serve_static_invoice(
 	server: &Node, recipient: &Node,
-) -> (msgs::OnionMessage, msgs::OnionMessage) {
+) -> (msgs::OnionMessageV1, msgs::OnionMessageV1) {
 	// First provide an OfferPathsRequest from the recipient to the server.
 	recipient.node.timer_tick_occurred();
 	let offer_paths_req = loop {
@@ -203,7 +203,7 @@ fn pass_static_invoice_server_messages(
 fn pass_async_payments_oms(
 	static_invoice: StaticInvoice, sender: &Node, always_online_recipient_counterparty: &Node,
 	recipient: &Node, recipient_id: Vec<u8>, invoice_request_path: BlindedMessagePath,
-) -> (msgs::OnionMessage, msgs::OnionMessage) {
+) -> (msgs::OnionMessageV1, msgs::OnionMessageV1) {
 	let sender_node_id = sender.node.get_our_node_id();
 	let always_online_node_id = always_online_recipient_counterparty.node.get_our_node_id();
 
@@ -377,7 +377,7 @@ fn expect_offer_paths_requests(recipient: &Node, next_hop_nodes: &[&Node]) {
 
 fn extract_invoice_request_om<'a>(
 	payer: &'a Node, next_hop_nodes: &[&'a Node],
-) -> (PublicKey, msgs::OnionMessage) {
+) -> (PublicKey, msgs::OnionMessageV1) {
 	extract_expected_om(
 		payer,
 		next_hop_nodes,
@@ -392,7 +392,7 @@ fn extract_invoice_request_om<'a>(
 
 fn extract_static_invoice_om<'a>(
 	invoice_server: &'a Node, next_hop_nodes: &[&'a Node],
-) -> (PublicKey, msgs::OnionMessage, StaticInvoice) {
+) -> (PublicKey, msgs::OnionMessageV1, StaticInvoice) {
 	let mut static_invoice = None;
 	let mut expected_msg_type = |peeled_onion: &_| {
 		if let PeeledOnion::Offers(OffersMessage::StaticInvoice(inv), _, _) = peeled_onion {
@@ -418,7 +418,7 @@ fn extract_static_invoice_om<'a>(
 
 fn extract_held_htlc_available_oms<'a>(
 	payer: &'a Node, next_hop_nodes: &[&'a Node],
-) -> Vec<(PublicKey, msgs::OnionMessage)> {
+) -> Vec<(PublicKey, msgs::OnionMessageV1)> {
 	extract_expected_om(
 		payer,
 		next_hop_nodes,
@@ -434,7 +434,7 @@ fn extract_held_htlc_available_oms<'a>(
 
 fn extract_release_htlc_oms<'a>(
 	recipient: &'a Node, next_hop_nodes: &[&'a Node],
-) -> Vec<(PublicKey, msgs::OnionMessage)> {
+) -> Vec<(PublicKey, msgs::OnionMessageV1)> {
 	extract_expected_om(
 		recipient,
 		next_hop_nodes,
@@ -451,7 +451,7 @@ fn extract_release_htlc_oms<'a>(
 fn extract_expected_om<F1, F2>(
 	msg_sender: &Node, next_hop_nodes: &[&Node], mut expected_msg_type: F1,
 	expected_msg_type_to_ignore: F2,
-) -> Vec<(PublicKey, msgs::OnionMessage)>
+) -> Vec<(PublicKey, msgs::OnionMessageV1)>
 where
 	F1: FnMut(&PeeledOnion<Infallible>) -> bool,
 	F2: Fn(&PeeledOnion<Infallible>) -> bool,
@@ -536,7 +536,7 @@ fn unify_blockheight_across_nodes(nodes: &[Node]) {
 // sending the static invoice OM to the sender.
 fn build_async_offer_and_init_payment(
 	amt_msat: u64, nodes: &[Node],
-) -> (StaticInvoice, PublicKey, msgs::OnionMessage) {
+) -> (StaticInvoice, PublicKey, msgs::OnionMessageV1) {
 	let sender = &nodes[0];
 	let sender_lsp = &nodes[1];
 	let invoice_server = &nodes[nodes.len() - 2];
@@ -582,7 +582,7 @@ fn build_async_offer_and_init_payment(
 }
 
 fn lock_in_htlc_for_static_invoice(
-	static_invoice_om: &msgs::OnionMessage, om_peer: PublicKey, sender: &Node, sender_lsp: &Node,
+	static_invoice_om: &msgs::OnionMessageV1, om_peer: PublicKey, sender: &Node, sender_lsp: &Node,
 ) -> PaymentHash {
 	// The sender should lock in the held HTLC with their LSP right after receiving the static invoice.
 	sender.onion_messenger.handle_onion_message(om_peer, &static_invoice_om);

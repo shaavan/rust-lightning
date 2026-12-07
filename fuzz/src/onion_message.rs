@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub fn do_test<L: Logger>(data: &[u8], logger: &L) {
 	let mut reader = &data[..];
 	if let Ok(msg) =
-		<msgs::OnionMessage as LengthReadable>::read_from_fixed_length_buffer(&mut reader)
+		<msgs::OnionMessageV1 as LengthReadable>::read_from_fixed_length_buffer(&mut reader)
 	{
 		let mut secret_bytes = [1; 32];
 		secret_bytes[31] = 2;
@@ -75,7 +75,7 @@ pub fn do_test<L: Logger>(data: &[u8], logger: &L) {
 		};
 
 		let mut features = InitFeatures::empty();
-		features.set_onion_messages_optional();
+		features.set_onion_messages_v1_optional();
 		let init = msgs::Init { features, networks: None, remote_network_address: None };
 
 		onion_messenger.peer_connected(peer_node_id, &init, false).unwrap();
@@ -99,7 +99,7 @@ pub extern "C" fn onion_message_run(data: *const u8, datalen: usize) {
 struct TestMessageRouter {}
 
 impl MessageRouter for TestMessageRouter {
-	fn find_path(
+	fn find_path_v1(
 		&self, _sender: PublicKey, _peers: Vec<PublicKey>, destination: Destination,
 	) -> Result<OnionMessagePath, ()> {
 		Ok(OnionMessagePath {

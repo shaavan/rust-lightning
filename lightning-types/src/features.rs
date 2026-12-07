@@ -53,7 +53,7 @@
 //!   (see [BOLT-2](https://github.com/lightning/bolts/blob/master/02-peer-protocol.md#channel-establishment-v2) for more information).
 //! - `SimpleClose` - requires/supports simplified closing negotiation
 //!   (see [BOLT-2](https://github.com/lightning/bolts/blob/master/02-peer-protocol.md#closing-negotiation-closing_complete-and-closing_sig) for more information).
-//! - `OnionMessages` - requires/supports forwarding onion messages
+//! - `OnionMessagesV1` - requires/supports forwarding onion messages
 //!   (see [BOLT-4](https://github.com/lightning/bolts/blob/master/04-onion-routing.md#onion-messages) for more information).
 //! - `ChannelType` - node supports the channel_type field in open/accept
 //!   (see [BOLT-2](https://github.com/lightning/bolts/blob/master/02-peer-protocol.md) for more information).
@@ -166,7 +166,7 @@ mod sealed {
 			// Byte 3
 			RouteBlinding | ShutdownAnySegwit | DualFund,
 			// Byte 4
-			Quiescence | OnionMessages,
+			Quiescence | OnionMessagesV1,
 			// Byte 5
 			AnchorZeroFeeCommitments | ProvideStorage | ChannelType | SCIDPrivacy,
 			// Byte 6
@@ -195,7 +195,7 @@ mod sealed {
 			// Byte 3
 			RouteBlinding | ShutdownAnySegwit | DualFund,
 			// Byte 4
-			Quiescence | OnionMessages,
+			Quiescence | OnionMessagesV1,
 			// Byte 5
 			AnchorZeroFeeCommitments | ProvideStorage | ChannelType | SCIDPrivacy,
 			// Byte 6
@@ -607,14 +607,14 @@ mod sealed {
 	);
 	define_feature!(
 		39,
-		OnionMessages,
+		OnionMessagesV1,
 		[InitContext, NodeContext],
-		"Feature flags for `option_onion_messages`.",
-		set_onion_messages_optional,
-		set_onion_messages_required,
-		clear_onion_messages,
-		supports_onion_messages,
-		requires_onion_messages
+		"Feature flags for OMv1 (`option_onion_messages`).",
+		set_onion_messages_v1_optional,
+		set_onion_messages_v1_required,
+		clear_onion_messages_v1,
+		supports_onion_messages_v1,
+		requires_onion_messages_v1
 	);
 	define_feature!(
 		41,
@@ -1325,7 +1325,7 @@ mod tests {
 		init_features.set_anchors_zero_fee_htlc_tx_optional();
 		init_features.set_route_blinding_optional();
 		init_features.set_shutdown_any_segwit_optional();
-		init_features.set_onion_messages_optional();
+		init_features.set_onion_messages_v1_optional();
 		init_features.set_channel_type_optional();
 		init_features.set_scid_privacy_optional();
 		init_features.set_zero_conf_optional();
