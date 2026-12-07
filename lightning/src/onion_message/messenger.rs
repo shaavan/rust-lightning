@@ -32,7 +32,8 @@ use crate::blinded_path::utils;
 use crate::blinded_path::{IntroductionNode, NodeIdLookUp};
 use crate::events::{Event, EventHandler, EventsProvider, ReplayEvent};
 use crate::ln::msgs::{
-	self, BaseMessageHandler, MessageSendEvent, OnionMessageHandler, OnionMessageV1, SocketAddress,
+	self, BaseMessageHandler, MessageSendEvent, OnionMessage, OnionMessageHandler, OnionMessageV1,
+	SocketAddress,
 };
 use crate::ln::onion_utils;
 use crate::routing::gossip::{NetworkGraph, NodeId, ReadOnlyNetworkGraph};
@@ -137,7 +138,7 @@ impl<
 ///
 /// # Sending Messages
 ///
-/// [`OnionMessageV1`]s are sent initially using [`OnionMessenger::send_onion_message`]. When handling
+/// [`OnionMessageV1`]s are sent initially using [`OnionMessenger::send_onion_message_v1`]. When handling
 /// a message, the matched handler may return a response message which `OnionMessenger` will send
 /// on its behalf.
 ///
@@ -225,7 +226,7 @@ impl<
 /// let destination = Destination::Node(destination_node_id);
 /// let instructions = MessageSendInstructions::WithoutReplyPath { destination };
 /// # let message = YourCustomMessage {};
-/// onion_messenger.send_onion_message(message, instructions);
+/// onion_messenger.send_onion_message_v1(message, instructions);
 ///
 /// // Create a blinded path to yourself, for someone to send an onion message to.
 /// # let your_node_id = hop_node_id1;
@@ -241,7 +242,7 @@ impl<
 /// let destination = Destination::BlindedPath(blinded_path);
 /// let instructions = MessageSendInstructions::WithoutReplyPath { destination };
 /// # let message = YourCustomMessage {};
-/// onion_messenger.send_onion_message(message, instructions);
+/// onion_messenger.send_onion_message_v1(message, instructions);
 /// ```
 ///
 /// [`InvoiceRequest`]: crate::offers::invoice_request::InvoiceRequest
@@ -282,14 +283,14 @@ pub struct OnionMessenger<
 	event_notifier: Notifier,
 }
 
-/// [`OnionMessageV1`]s buffered to be sent.
+/// Outbound onion messages buffered in FIFO order.
 enum OnionMessageRecipient {
 	/// Messages for a node connected as a peer.
-	ConnectedPeer(VecDeque<OnionMessageV1>),
+	ConnectedPeer(VecDeque<OnionMessage>),
 
 	/// Messages for a node that is not yet connected, which are dropped after [`MAX_TIMER_TICKS`]
 	/// and tracked here.
-	PendingConnection(VecDeque<OnionMessageV1>, Option<Vec<SocketAddress>>, usize),
+	PendingConnection(VecDeque<OnionMessage>, Option<Vec<SocketAddress>>, usize),
 }
 
 impl OnionMessageRecipient {
@@ -297,14 +298,14 @@ impl OnionMessageRecipient {
 		Self::PendingConnection(VecDeque::new(), Some(addresses), 0)
 	}
 
-	fn pending_messages(&self) -> &VecDeque<OnionMessageV1> {
+	fn pending_messages(&self) -> &VecDeque<OnionMessage> {
 		match self {
 			OnionMessageRecipient::ConnectedPeer(pending_messages) => pending_messages,
 			OnionMessageRecipient::PendingConnection(pending_messages, _, _) => pending_messages,
 		}
 	}
 
-	fn enqueue_message(&mut self, message: OnionMessageV1) {
+	fn enqueue_message(&mut self, message: OnionMessage) {
 		let pending_messages = match self {
 			OnionMessageRecipient::ConnectedPeer(pending_messages) => pending_messages,
 			OnionMessageRecipient::PendingConnection(pending_messages, _, _) => pending_messages,
@@ -313,7 +314,7 @@ impl OnionMessageRecipient {
 		pending_messages.push_back(message);
 	}
 
-	fn dequeue_message(&mut self) -> Option<OnionMessageV1> {
+	fn dequeue_message(&mut self) -> Option<OnionMessage> {
 		let pending_messages = match self {
 			OnionMessageRecipient::ConnectedPeer(pending_messages) => pending_messages,
 			OnionMessageRecipient::PendingConnection(pending_messages, _, _) => {
@@ -326,13 +327,16 @@ impl OnionMessageRecipient {
 	}
 
 	#[cfg(test)]
-	fn release_pending_messages(&mut self) -> VecDeque<OnionMessageV1> {
+	fn release_pending_messages_v1(&mut self) -> VecDeque<OnionMessageV1> {
 		let pending_messages = match self {
 			OnionMessageRecipient::ConnectedPeer(pending_messages) => pending_messages,
 			OnionMessageRecipient::PendingConnection(pending_messages, _, _) => pending_messages,
 		};
 
 		core::mem::take(pending_messages)
+			.into_iter()
+			.map(crate::util::test_utils::expect_onion_message_v1)
+			.collect()
 	}
 
 	fn mark_connected(&mut self) {
@@ -400,7 +404,7 @@ impl Responder {
 pub struct ResponseInstruction {
 	/// The destination in a response is always a [`Destination::BlindedPath`] but using a
 	/// [`Destination`] rather than an explicit [`BlindedMessagePath`] simplifies the logic in
-	/// [`OnionMessenger::send_onion_message_internal`] somewhat.
+	/// [`OnionMessenger::send_onion_message_v1_internal`] somewhat.
 	destination: Destination,
 	context: Option<MessageContext>,
 }
@@ -917,7 +921,7 @@ impl Destination {
 
 /// Result of successfully [sending an onion message].
 ///
-/// [sending an onion message]: OnionMessenger::send_onion_message
+/// [sending an onion message]: OnionMessenger::send_onion_message_v1
 #[derive(Clone, Hash, Debug, PartialEq, Eq)]
 pub enum SendSuccess {
 	/// The message was buffered and will be sent once it is processed by
@@ -930,7 +934,7 @@ pub enum SendSuccess {
 
 /// Errors that may occur when [sending an onion message].
 ///
-/// [sending an onion message]: OnionMessenger::send_onion_message
+/// [sending an onion message]: OnionMessenger::send_onion_message_v1
 #[derive(Clone, Hash, Debug, PartialEq, Eq)]
 pub enum SendError {
 	/// Errored computing onion message packet keys.
@@ -1478,7 +1482,7 @@ impl<
 	///    generate an [`Event::OnionMessagePeerConnected`]. Event handlers will
 	///    then fetch all previously intercepted onion messages for this peer.
 	/// 3. Once the stored onion messages are fetched, they can finally be
-	///    forwarded to the now-online peer via [`Self::forward_onion_message`].
+	///    forwarded to the now-online peer via [`Self::forward_onion_message_v1`].
 	///
 	/// # Note
 	///
@@ -1545,13 +1549,13 @@ impl<
 	}
 
 	/// Sends an [`OnionMessageV1`] based on its [`MessageSendInstructions`].
-	pub fn send_onion_message<T: OnionMessageContents>(
+	pub fn send_onion_message_v1<T: OnionMessageContents>(
 		&self, contents: T, instructions: MessageSendInstructions,
 	) -> Result<SendSuccess, SendError> {
-		self.send_onion_message_internal(contents, instructions, format_args!(""))
+		self.send_onion_message_v1_internal(contents, instructions, format_args!(""))
 	}
 
-	fn send_onion_message_internal<T: OnionMessageContents>(
+	fn send_onion_message_v1_internal<T: OnionMessageContents>(
 		&self, contents: T, instructions: MessageSendInstructions, log_suffix: fmt::Arguments,
 	) -> Result<SendSuccess, SendError> {
 		let is_forward = matches!(instructions, MessageSendInstructions::ForwardedMessage { .. });
@@ -1617,7 +1621,7 @@ impl<
 			})?;
 
 		let result = if is_forward {
-			self.enqueue_forwarded_onion_message(
+			self.enqueue_forwarded_onion_message_v1(
 				None,
 				NextMessageHop::NodeId(first_node_id),
 				onion_message,
@@ -1625,7 +1629,7 @@ impl<
 			)
 			.map(|()| SendSuccess::Buffered)
 		} else {
-			self.enqueue_outbound_onion_message(onion_message, first_node_id, addresses)
+			self.enqueue_outbound_onion_message(onion_message.into(), first_node_id, addresses)
 		};
 
 		match result.as_ref() {
@@ -1707,9 +1711,9 @@ impl<
 			.map_err(|_| SendError::PathNotFound)
 	}
 
+	/// Buffers an outbound message, preserving shared connection handling and queue order.
 	fn enqueue_outbound_onion_message(
-		&self, onion_message: OnionMessageV1, first_node_id: PublicKey,
-		addresses: Vec<SocketAddress>,
+		&self, onion_message: OnionMessage, first_node_id: PublicKey, addresses: Vec<SocketAddress>,
 	) -> Result<SendSuccess, SendError> {
 		let mut message_recipients = self.message_recipients.lock().unwrap();
 		if outbound_buffer_full(&first_node_id, true, &message_recipients) {
@@ -1734,7 +1738,7 @@ impl<
 		}
 	}
 
-	fn enqueue_forwarded_onion_message(
+	fn enqueue_forwarded_onion_message_v1(
 		&self, prev_hop: Option<PublicKey>, next_hop: NextMessageHop,
 		onion_message: OnionMessageV1, log_suffix: fmt::Arguments,
 	) -> Result<(), SendError> {
@@ -1783,7 +1787,7 @@ impl<
 			hash_map::Entry::Occupied(mut e)
 				if matches!(e.get(), OnionMessageRecipient::ConnectedPeer(..)) =>
 			{
-				e.get_mut().enqueue_message(onion_message);
+				e.get_mut().enqueue_message(onion_message.into());
 				log_trace!(
 					self.logger,
 					"Forwarding an onion message to peer {} {}",
@@ -1825,7 +1829,7 @@ impl<
 	/// the [`OnionMessenger`] with [`Self::new_with_offline_peer_interception`]
 	/// and want to forward a previously intercepted onion message to a peer that
 	/// has just come online.
-	pub fn forward_onion_message(
+	pub fn forward_onion_message_v1(
 		&self, message: OnionMessageV1, peer_node_id: &PublicKey,
 	) -> Result<(), SendError> {
 		let mut message_recipients = self.message_recipients.lock().unwrap();
@@ -1835,7 +1839,7 @@ impl<
 
 		match message_recipients.entry(*peer_node_id) {
 			hash_map::Entry::Occupied(mut e) if e.get().is_connected() => {
-				e.get_mut().enqueue_message(message);
+				e.get_mut().enqueue_message(message.into());
 				Ok(())
 			},
 			_ => Err(SendError::InvalidFirstHop(*peer_node_id)),
@@ -1843,7 +1847,7 @@ impl<
 	}
 
 	#[cfg(any(test, feature = "_test_utils"))]
-	pub fn send_onion_message_using_path<T: OnionMessageContents>(
+	pub fn send_onion_message_v1_using_path<T: OnionMessageContents>(
 		&self, path: OnionMessagePath, contents: T, reply_path: Option<BlindedMessagePath>,
 	) -> Result<SendSuccess, SendError> {
 		let (first_node_id, onion_message, addresses) = create_onion_message_v1(
@@ -1855,7 +1859,7 @@ impl<
 			contents,
 			reply_path,
 		)?;
-		self.enqueue_outbound_onion_message(onion_message, first_node_id, addresses)
+		self.enqueue_outbound_onion_message(onion_message.into(), first_node_id, addresses)
 	}
 
 	pub(crate) fn peel_onion_message(
@@ -1878,11 +1882,11 @@ impl<
 	/// sent. Then, they can transfer the associated [`Responder`] to another task responsible for
 	/// generating the response asynchronously. Subsequently, when the response is prepared and
 	/// ready for sending, that task can invoke this method to enqueue the response for delivery.
-	pub fn handle_onion_message_response<T: OnionMessageContents>(
+	pub fn handle_onion_message_v1_response<T: OnionMessageContents>(
 		&self, response: T, instructions: ResponseInstruction,
 	) -> Result<SendSuccess, SendError> {
 		let message_type = response.msg_type();
-		self.send_onion_message_internal(
+		self.send_onion_message_v1_internal(
 			response,
 			instructions.into_instructions(),
 			format_args!("when responding with {} to an onion message", message_type,),
@@ -1898,7 +1902,7 @@ impl<
 		// We don't want to disconnect the peers by removing them entirely from the original map, so we
 		// release the pending message buffers individually.
 		for (node_id, recipient) in &mut *message_recipients {
-			msgs.insert(*node_id, recipient.release_pending_messages());
+			msgs.insert(*node_id, recipient.release_pending_messages_v1());
 		}
 		msgs
 	}
@@ -1907,7 +1911,7 @@ impl<
 	fn enqueue_messages_from_handlers(&self) {
 		// Enqueue any initiating `OffersMessage`s to send.
 		for (message, instructions) in self.offers_handler.release_pending_messages() {
-			let _ = self.send_onion_message_internal(
+			let _ = self.send_onion_message_v1_internal(
 				message,
 				instructions,
 				format_args!("when sending OffersMessage"),
@@ -1915,7 +1919,7 @@ impl<
 		}
 
 		for (message, instructions) in self.async_payments_handler.release_pending_messages() {
-			let _ = self.send_onion_message_internal(
+			let _ = self.send_onion_message_v1_internal(
 				message,
 				instructions,
 				format_args!("when sending AsyncPaymentsMessage"),
@@ -1924,7 +1928,7 @@ impl<
 
 		// Enqueue any initiating `DNSResolverMessage`s to send.
 		for (message, instructions) in self.dns_resolver_handler.release_pending_messages() {
-			let _ = self.send_onion_message_internal(
+			let _ = self.send_onion_message_v1_internal(
 				message,
 				instructions,
 				format_args!("when sending DNSResolverMessage"),
@@ -1933,7 +1937,7 @@ impl<
 
 		// Enqueue any initiating `CustomMessage`s to send.
 		for (message, instructions) in self.custom_handler.release_pending_custom_messages() {
-			let _ = self.send_onion_message_internal(
+			let _ = self.send_onion_message_v1_internal(
 				message,
 				instructions,
 				format_args!("when sending CustomMessage"),
@@ -2322,7 +2326,7 @@ impl<
 				let response_instructions =
 					self.offers_handler.handle_message(message, context, responder);
 				if let Some((msg, instructions)) = response_instructions {
-					let _ = self.handle_onion_message_response(msg, instructions);
+					let _ = self.handle_onion_message_v1_response(msg, instructions);
 				}
 			},
 			Ok(PeeledOnion::AsyncPayments(message, context, reply_path)) => {
@@ -2334,14 +2338,14 @@ impl<
 							.async_payments_handler
 							.handle_offer_paths_request(msg, context, responder);
 						if let Some((msg, instructions)) = response_instructions {
-							let _ = self.handle_onion_message_response(msg, instructions);
+							let _ = self.handle_onion_message_v1_response(msg, instructions);
 						}
 					},
 					AsyncPaymentsMessage::OfferPaths(msg) => {
 						let response_instructions =
 							self.async_payments_handler.handle_offer_paths(msg, context, responder);
 						if let Some((msg, instructions)) = response_instructions {
-							let _ = self.handle_onion_message_response(msg, instructions);
+							let _ = self.handle_onion_message_v1_response(msg, instructions);
 						}
 					},
 					AsyncPaymentsMessage::ServeStaticInvoice(msg) => {
@@ -2356,7 +2360,7 @@ impl<
 							.async_payments_handler
 							.handle_held_htlc_available(msg, context, responder);
 						if let Some((msg, instructions)) = response_instructions {
-							let _ = self.handle_onion_message_response(msg, instructions);
+							let _ = self.handle_onion_message_v1_response(msg, instructions);
 						}
 					},
 					AsyncPaymentsMessage::ReleaseHeldHtlc(msg) => {
@@ -2380,7 +2384,7 @@ impl<
 						let response_instructions =
 							self.dns_resolver_handler.handle_dnssec_query(msg, responder);
 						if let Some((msg, instructions)) = response_instructions {
-							let _ = self.handle_onion_message_response(msg, instructions);
+							let _ = self.handle_onion_message_v1_response(msg, instructions);
 						}
 					},
 					DNSResolverMessage::DNSSECProof(msg) => {
@@ -2417,11 +2421,11 @@ impl<
 				let response_instructions =
 					self.custom_handler.handle_custom_message(message, context, responder);
 				if let Some((msg, instructions)) = response_instructions {
-					let _ = self.handle_onion_message_response(msg, instructions);
+					let _ = self.handle_onion_message_v1_response(msg, instructions);
 				}
 			},
 			Ok(PeeledOnion::Forward(next_hop, onion_message)) => {
-				let _ = self.enqueue_forwarded_onion_message(
+				let _ = self.enqueue_forwarded_onion_message_v1(
 					Some(peer_node_id),
 					next_hop,
 					onion_message,
@@ -2457,7 +2461,7 @@ impl<
 	// Before returning any messages to send for the peer, this method will see if any messages were
 	// enqueued in the handler by users, find a path to the corresponding blinded path's introduction
 	// node, and then enqueue the message for sending to the first peer in the full path.
-	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessageV1> {
+	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessage> {
 		self.enqueue_messages_from_handlers();
 
 		let mut message_recipients = self.message_recipients.lock().unwrap();
