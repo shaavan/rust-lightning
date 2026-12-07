@@ -1241,7 +1241,7 @@ pub enum Event {
 		/// Only filled in for payments received on LDK versions 0.1 and higher.
 		payment_id: Option<PaymentId>,
 	},
-	/// Indicates that a peer connection with a node is needed in order to send an [`OnionMessageV1`].
+	/// Indicates that a peer connection with a node is needed in order to send an [`OnionMessage`].
 	///
 	/// Typically, this happens when a [`MessageRouter`] is unable to find a complete path to a
 	/// [`Destination`]. Once a connection is established, any messages buffered by an
@@ -1256,7 +1256,7 @@ pub enum Event {
 	/// the need for a connection is transient and will be regenerated if the messages requiring it
 	/// still need sending after a restart.
 	///
-	/// [`OnionMessageV1`]: msgs::OnionMessageV1
+	/// [`OnionMessage`]: msgs::OnionMessage
 	/// [`MessageRouter`]: crate::onion_message::messenger::MessageRouter
 	/// [`Destination`]: crate::onion_message::messenger::Destination
 	/// [`OnionMessageHandler`]: crate::ln::msgs::OnionMessageHandler

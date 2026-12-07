@@ -53,7 +53,7 @@ pub(crate) trait TestEq {}
 #[cfg(not(test))]
 impl<T> TestEq for T {}
 
-/// A Lightning message returned by [`read`] when decoding bytes received over the wire. Each
+/// A Lightning message encoded for sending or returned by [`read`] when decoding. Each
 /// variant contains a message from [`msgs`] or otherwise the message type if unknown.
 #[allow(missing_docs)]
 #[derive(Debug)]
@@ -93,6 +93,7 @@ pub(crate) enum Message<T: core::fmt::Debug + Type + TestEq> {
 	#[cfg(simple_close)]
 	ClosingSig(msgs::ClosingSig),
 	OnionMessageV1(msgs::OnionMessageV1),
+	OnionMessageV2(msgs::OnionMessageV2),
 	StartBatch(msgs::StartBatch),
 	UpdateAddHTLC(msgs::UpdateAddHTLC),
 	UpdateFulfillHTLC(msgs::UpdateFulfillHTLC),
@@ -155,6 +156,7 @@ impl<T: core::fmt::Debug + Type + TestEq> Writeable for Message<T> {
 			#[cfg(simple_close)]
 			&Message::ClosingSig(ref msg) => msg.write(writer),
 			&Message::OnionMessageV1(ref msg) => msg.write(writer),
+			&Message::OnionMessageV2(ref msg) => msg.write(writer),
 			&Message::StartBatch(ref msg) => msg.write(writer),
 			&Message::UpdateAddHTLC(ref msg) => msg.write(writer),
 			&Message::UpdateFulfillHTLC(ref msg) => msg.write(writer),
@@ -217,6 +219,7 @@ impl<T: core::fmt::Debug + Type + TestEq> Type for Message<T> {
 			#[cfg(simple_close)]
 			&Message::ClosingSig(ref msg) => msg.type_id(),
 			&Message::OnionMessageV1(ref msg) => msg.type_id(),
+			&Message::OnionMessageV2(ref msg) => msg.type_id(),
 			&Message::StartBatch(ref msg) => msg.type_id(),
 			&Message::UpdateAddHTLC(ref msg) => msg.type_id(),
 			&Message::UpdateFulfillHTLC(ref msg) => msg.type_id(),
@@ -605,6 +608,10 @@ impl Encode for msgs::TxAbort {
 
 impl Encode for msgs::OnionMessageV1 {
 	const TYPE: u16 = 513;
+}
+
+impl Encode for msgs::OnionMessageV2 {
+	const TYPE: u16 = 515;
 }
 
 impl Encode for msgs::StartBatch {
