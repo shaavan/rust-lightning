@@ -1599,14 +1599,26 @@ impl<
 			if peer.should_buffer_onion_message() {
 				if let Some((peer_node_id, _)) = peer.their_node_id {
 					let handler = &self.message_handler.onion_message_handler;
-					if let Some(next_onion_message) =
-						handler.next_onion_message_for_peer(peer_node_id)
-					{
-						let msg = match next_onion_message {
-							msgs::OnionMessage::V1(message) => Message::OnionMessageV1(message),
-						};
-						// OMs are delivered on a best-effort basis, drop if unsendable.
-						let _ = self.enqueue_message(peer, msg);
+					if let Some(message) = handler.next_onion_message_for_peer(peer_node_id) {
+						let message =
+							match message {
+								msgs::OnionMessage::V1(message) => {
+									Some(Message::OnionMessageV1(message))
+								},
+								msgs::OnionMessage::V2(message) => {
+									if peer.their_features.as_ref().map_or(false, |features| {
+										features.supports_onion_messages_v2()
+									}) {
+										Some(Message::OnionMessageV2(*message))
+									} else {
+										None
+									}
+								},
+							};
+						if let Some(message) = message {
+							// OMs are delivered on a best-effort basis, drop if unsendable.
+							let _ = self.enqueue_message(peer, message);
+						}
 					}
 				}
 			}
@@ -1827,8 +1839,8 @@ impl<
 
 	/// Append a message to a peer's pending outbound/write buffer
 	///
-	/// Returns `Err(())` if the message was too large to send (and was thus dropped). This may
-	/// result in us getting out of sync with the peer!
+	/// Returns `Err(())` if the message cannot be serialized or is too large to send and is dropped.
+	/// This may result in us getting out of sync with the peer!
 	fn enqueue_message(
 		&self, peer: &mut Peer, message: Message<CMH::CustomMessage>,
 	) -> Result<(), ()> {
@@ -2805,6 +2817,9 @@ impl<
 				let onion_message_handler = &self.message_handler.onion_message_handler;
 				onion_message_handler.handle_onion_message_v1(their_node_id, &msg);
 			},
+
+			// This variant is used for outbound encoding; OMv2 packet reception is not enabled.
+			Message::OnionMessageV2(_) => {},
 
 			// Unknown messages:
 			Message::Unknown(type_id) if message.is_even() => {

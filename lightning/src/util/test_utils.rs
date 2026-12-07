@@ -107,6 +107,7 @@ use super::test_channel_signer::SignerOp;
 pub fn expect_onion_message_v1(message: msgs::OnionMessage) -> msgs::OnionMessageV1 {
 	match message {
 		msgs::OnionMessage::V1(message) => message,
+		msgs::OnionMessage::V2(_) => panic!("Expected an OMv1 message"),
 	}
 }
 
