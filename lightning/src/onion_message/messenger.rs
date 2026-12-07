@@ -22,9 +22,9 @@ use super::offers::{OffersMessage, OffersMessageHandler};
 use super::packet::OnionMessageContents;
 use super::packet::ParsedOnionMessageContents;
 use super::packet::{
-	ForwardControlTlvs, HopDataV2, PacketV1, PacketV2, Payload, PayloadV2, ReceiveControlTlvs,
-	BIG_PACKET_HOP_DATA_LEN, SMALL_PACKET_HOP_DATA_LEN, V2_HOP_DATA_PLAINTEXT_LEN,
-	V2_PAYLOAD_LENGTHS, V2_ROUTING_HEADER_LEN, V2_SLOT_LEN,
+	ForwardControlTlvsV1, HopDataV2, PacketV1, PacketV2, PayloadV1, PayloadV2,
+	ReceiveControlTlvsV1, V1_BIG_PACKET_HOP_DATA_LEN, V1_SMALL_PACKET_HOP_DATA_LEN,
+	V2_HOP_DATA_PLAINTEXT_LEN, V2_PAYLOAD_LENGTHS, V2_ROUTING_HEADER_LEN, V2_SLOT_LEN,
 };
 use crate::blinded_path::message::{
 	AsyncPaymentsContext, BlindedMessagePath, DNSResolverContext, ForwardTlvs, MessageContext,
@@ -1462,9 +1462,9 @@ pub fn peel_onion_message_v1<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageH
 
 	match next_hop {
 		Ok((
-			Payload::Receive {
+			PayloadV1::Receive {
 				message,
-				control_tlvs: ReceiveControlTlvs::Unblinded(ReceiveTlvs { context }),
+				control_tlvs: ReceiveControlTlvsV1::Unblinded(ReceiveTlvs { context }),
 				reply_path,
 				control_tlvs_from_local_node,
 				control_tlvs_from_phantom_participant: _,
@@ -1536,7 +1536,7 @@ pub fn peel_onion_message_v1<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageH
 			},
 		},
 		Ok((
-			Payload::Dummy { control_tlvs_authenticated },
+			PayloadV1::Dummy { control_tlvs_authenticated },
 			Some((next_hop_hmac, new_packet_bytes)),
 		)) => {
 			if !control_tlvs_authenticated {
@@ -1553,7 +1553,7 @@ pub fn peel_onion_message_v1<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageH
 			peel_onion_message_v1(&onion_message, secp_ctx, node_signer, logger, custom_handler)
 		},
 		Ok((
-			Payload::Forward(ForwardControlTlvs::Unblinded(ForwardTlvs {
+			PayloadV1::Forward(ForwardControlTlvsV1::Unblinded(ForwardTlvs {
 				next_hop,
 				next_blinding_override,
 			})),
@@ -2897,7 +2897,7 @@ fn packet_payloads_and_keys_v1<
 >(
 	secp_ctx: &Secp256k1<S>, unblinded_path: Vec<PublicKey>, destination: Destination, message: T,
 	mut reply_path: Option<BlindedMessagePath>, session_priv: &SecretKey,
-) -> Result<(Vec<(Payload<T>, [u8; 32])>, Vec<onion_utils::OnionKeys>), SendError> {
+) -> Result<(Vec<(PayloadV1<T>, [u8; 32])>, Vec<onion_utils::OnionKeys>), SendError> {
 	let num_hops = unblinded_path.len() + destination.num_hops();
 	let mut payloads = Vec::with_capacity(num_hops);
 	let mut onion_packet_keys = Vec::with_capacity(num_hops);
@@ -2920,7 +2920,7 @@ fn packet_payloads_and_keys_v1<
 	let mut blinded_path_idx = 0;
 	let mut prev_control_tlvs_ss = None;
 	let mut final_control_tlvs = None;
-	utils::construct_keys_for_onion_message(
+	utils::construct_keys_for_onion_message_v1(
 		secp_ctx,
 		unblinded_path.into_iter(),
 		destination,
@@ -2929,7 +2929,7 @@ fn packet_payloads_and_keys_v1<
 			if num_unblinded_hops != 0 && unblinded_path_idx < num_unblinded_hops {
 				if let Some(ss) = prev_control_tlvs_ss.take() {
 					payloads.push((
-						Payload::Forward(ForwardControlTlvs::Unblinded(ForwardTlvs {
+						PayloadV1::Forward(ForwardControlTlvsV1::Unblinded(ForwardTlvs {
 							next_hop: NextMessageHop::NodeId(unblinded_pk_opt.unwrap()),
 							next_blinding_override: None,
 						})),
@@ -2941,7 +2941,7 @@ fn packet_payloads_and_keys_v1<
 			} else if let Some((intro_node_id, blinding_pt)) = intro_node_id_blinding_pt.take() {
 				if let Some(control_tlvs_ss) = prev_control_tlvs_ss.take() {
 					payloads.push((
-						Payload::Forward(ForwardControlTlvs::Unblinded(ForwardTlvs {
+						PayloadV1::Forward(ForwardControlTlvsV1::Unblinded(ForwardTlvs {
 							next_hop: NextMessageHop::NodeId(intro_node_id),
 							next_blinding_override: Some(blinding_pt),
 						})),
@@ -2951,12 +2951,12 @@ fn packet_payloads_and_keys_v1<
 			}
 			if blinded_path_idx < num_blinded_hops.saturating_sub(1) && enc_payload_opt.is_some() {
 				payloads.push((
-					Payload::Forward(ForwardControlTlvs::Blinded(enc_payload_opt.unwrap())),
+					PayloadV1::Forward(ForwardControlTlvsV1::Blinded(enc_payload_opt.unwrap())),
 					control_tlvs_ss,
 				));
 				blinded_path_idx += 1;
 			} else if let Some(encrypted_payload) = enc_payload_opt {
-				final_control_tlvs = Some(ReceiveControlTlvs::Blinded(encrypted_payload));
+				final_control_tlvs = Some(ReceiveControlTlvsV1::Blinded(encrypted_payload));
 				prev_control_tlvs_ss = Some(control_tlvs_ss);
 			}
 
@@ -2975,7 +2975,7 @@ fn packet_payloads_and_keys_v1<
 
 	if let Some(control_tlvs) = final_control_tlvs {
 		payloads.push((
-			Payload::Receive {
+			PayloadV1::Receive {
 				control_tlvs,
 				reply_path: reply_path.take(),
 				message,
@@ -2986,8 +2986,8 @@ fn packet_payloads_and_keys_v1<
 		));
 	} else {
 		payloads.push((
-			Payload::Receive {
-				control_tlvs: ReceiveControlTlvs::Unblinded(ReceiveTlvs { context: None }),
+			PayloadV1::Receive {
+				control_tlvs: ReceiveControlTlvsV1::Unblinded(ReceiveTlvs { context: None }),
 				reply_path: reply_path.take(),
 				message,
 				control_tlvs_from_local_node: false,
@@ -3000,9 +3000,9 @@ fn packet_payloads_and_keys_v1<
 	Ok((payloads, onion_packet_keys))
 }
 
-/// Errors if the serialized payload size exceeds onion_message::BIG_PACKET_HOP_DATA_LEN
+/// Errors if the serialized payload size exceeds onion_message::V1_BIG_PACKET_HOP_DATA_LEN
 fn construct_onion_message_packet_v1<T: OnionMessageContents>(
-	payloads: Vec<(Payload<T>, [u8; 32])>, onion_keys: Vec<onion_utils::OnionKeys>,
+	payloads: Vec<(PayloadV1<T>, [u8; 32])>, onion_keys: Vec<onion_utils::OnionKeys>,
 	prng_seed: [u8; 32],
 ) -> Result<PacketV1, ()> {
 	// Spec rationale:
@@ -3010,10 +3010,10 @@ fn construct_onion_message_packet_v1<T: OnionMessageContents>(
 	// onion, but this should be used sparingly as it is reduces anonymity set, hence the
 	// recommendation that it either look like an HTLC onion, or if larger, be a fixed size."
 	let payloads_ser_len = onion_utils::payloads_serialized_length(&payloads);
-	let hop_data_len = if payloads_ser_len <= SMALL_PACKET_HOP_DATA_LEN {
-		SMALL_PACKET_HOP_DATA_LEN
-	} else if payloads_ser_len <= BIG_PACKET_HOP_DATA_LEN {
-		BIG_PACKET_HOP_DATA_LEN
+	let hop_data_len = if payloads_ser_len <= V1_SMALL_PACKET_HOP_DATA_LEN {
+		V1_SMALL_PACKET_HOP_DATA_LEN
+	} else if payloads_ser_len <= V1_BIG_PACKET_HOP_DATA_LEN {
+		V1_BIG_PACKET_HOP_DATA_LEN
 	} else {
 		return Err(());
 	};

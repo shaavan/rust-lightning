@@ -6,3 +6,7 @@
    `create_onion_message_v1` and `create_onion_message_v1_resolving_destination`.
    Callers must use the new names; no compatibility aliases are provided.
    OMv1 wire encoding and serialized data remain unchanged.
+ * OMv1 packet internals use `PayloadV1`, `ControlTlvsV1`,
+   `ForwardControlTlvsV1`, and `ReceiveControlTlvsV1`. Packet-size constants use
+   the `V1_` prefix, and the key-construction helper is named
+   `construct_keys_for_onion_message_v1`.

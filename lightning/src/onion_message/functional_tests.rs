@@ -1034,7 +1034,7 @@ fn peer_buffer_full() {
 #[test]
 fn many_hops() {
 	// Check we can send over a route with many hops. This will exercise our logic for onion messages
-	// of size [`crate::onion_message::packet::BIG_PACKET_HOP_DATA_LEN`].
+	// of size [`crate::onion_message::packet::V1_BIG_PACKET_HOP_DATA_LEN`].
 	let num_nodes: usize = 25;
 	let nodes = create_nodes(num_nodes as u8);
 	let test_msg = TestCustomMessage::Pong;

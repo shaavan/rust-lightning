@@ -105,7 +105,7 @@ macro_rules! build_keys_helper {
 	};
 }
 
-pub(crate) fn construct_keys_for_onion_message<'a, T, I, F>(
+pub(crate) fn construct_keys_for_onion_message_v1<'a, T, I, F>(
 	secp_ctx: &Secp256k1<T>, unblinded_path: I, destination: Destination, session_priv: &SecretKey,
 	mut callback: F,
 ) where

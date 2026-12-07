@@ -36,9 +36,9 @@ use core::cmp;
 use core::fmt;
 
 // Per the spec, an onion message packet's `hop_data` field length should be
-// SMALL_PACKET_HOP_DATA_LEN if it fits, else BIG_PACKET_HOP_DATA_LEN if it fits.
-pub(super) const SMALL_PACKET_HOP_DATA_LEN: usize = 1300;
-pub(super) const BIG_PACKET_HOP_DATA_LEN: usize = 32768;
+// V1_SMALL_PACKET_HOP_DATA_LEN if it fits, else V1_BIG_PACKET_HOP_DATA_LEN if it fits.
+pub(super) const V1_SMALL_PACKET_HOP_DATA_LEN: usize = 1300;
+pub(super) const V1_BIG_PACKET_HOP_DATA_LEN: usize = 32768;
 
 /// The plaintext routing data for one OMv2 hop is always 66 bytes.
 /// For forwarding, it contains the next node id (33 bytes) and next path key (33 bytes).
@@ -244,9 +244,9 @@ impl<H: CustomOnionMessageHandler + ?Sized> LengthReadableArgs<&H> for PayloadV2
 /// Onion message payloads contain "control" TLVs and "data" TLVs. Control TLVs are used to route
 /// the onion message from hop to hop and for path verification, whereas data TLVs contain the onion
 /// message content itself, such as an invoice request.
-pub(super) enum Payload<T: OnionMessageContents> {
+pub(super) enum PayloadV1<T: OnionMessageContents> {
 	/// This payload is for an intermediate hop.
-	Forward(ForwardControlTlvs),
+	Forward(ForwardControlTlvsV1),
 	/// This payload is a dummy hop, and is intended to be peeled.
 	Dummy {
 		/// The payload was authenticated with the additional key that was
@@ -255,17 +255,17 @@ pub(super) enum Payload<T: OnionMessageContents> {
 	},
 	/// This payload is for the final hop.
 	Receive {
-		/// The [`ReceiveControlTlvs`] were authenticated with the [`ReceiveAuthKey`] which was
+		/// The [`ReceiveControlTlvsV1`] were authenticated with the [`ReceiveAuthKey`] which was
 		/// provided to [`ReadableArgs::read`].
 		control_tlvs_from_local_node: bool,
-		/// The [`ReceiveControlTlvs`] were authenticated with the
+		/// The [`ReceiveControlTlvsV1`] were authenticated with the
 		/// [`ExpandedKey::phantom_node_blinded_path_key`] which was provided to
 		/// [`ReadableArgs::read`].
 		/// Note that this is currently never actually read, but exists to signal the type of
 		/// authentication we can do.
 		#[allow(dead_code)]
 		control_tlvs_from_phantom_participant: bool,
-		control_tlvs: ReceiveControlTlvs,
+		control_tlvs: ReceiveControlTlvsV1,
 		reply_path: Option<BlindedMessagePath>,
 		message: T,
 	},
@@ -344,7 +344,7 @@ pub trait OnionMessageContents: Writeable + core::fmt::Debug {
 }
 
 /// Forward control TLVs in their blinded and unblinded form.
-pub(super) enum ForwardControlTlvs {
+pub(super) enum ForwardControlTlvsV1 {
 	/// If we're sending to a blinded path, the node that constructed the blinded path has provided
 	/// this hop's control TLVs, already encrypted into bytes.
 	Blinded(Vec<u8>),
@@ -356,22 +356,22 @@ pub(super) enum ForwardControlTlvs {
 }
 
 /// Receive control TLVs in their blinded and unblinded form.
-pub(super) enum ReceiveControlTlvs {
-	/// See [`ForwardControlTlvs::Blinded`].
+pub(super) enum ReceiveControlTlvsV1 {
+	/// See [`ForwardControlTlvsV1::Blinded`].
 	Blinded(Vec<u8>),
-	/// See [`ForwardControlTlvs::Unblinded`] and [`crate::blinded_path::message::ReceiveTlvs`].
+	/// See [`ForwardControlTlvsV1::Unblinded`] and [`crate::blinded_path::message::ReceiveTlvs`].
 	Unblinded(ReceiveTlvs),
 }
 
 // Uses the provided secret to simultaneously encode and encrypt the unblinded control TLVs.
-impl<T: OnionMessageContents> Writeable for (Payload<T>, [u8; 32]) {
+impl<T: OnionMessageContents> Writeable for (PayloadV1<T>, [u8; 32]) {
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
 		match &self.0 {
-			Payload::Forward(ForwardControlTlvs::Blinded(encrypted_bytes)) => {
+			PayloadV1::Forward(ForwardControlTlvsV1::Blinded(encrypted_bytes)) => {
 				_encode_varint_length_prefixed_tlv!(w, { (4, encrypted_bytes, required_vec) })
 			},
-			Payload::Receive {
-				control_tlvs: ReceiveControlTlvs::Blinded(encrypted_bytes),
+			PayloadV1::Receive {
+				control_tlvs: ReceiveControlTlvsV1::Blinded(encrypted_bytes),
 				reply_path,
 				message,
 				control_tlvs_from_local_node: _,
@@ -383,16 +383,16 @@ impl<T: OnionMessageContents> Writeable for (Payload<T>, [u8; 32]) {
 					(message.tlv_type(), message, required)
 				})
 			},
-			Payload::Forward(ForwardControlTlvs::Unblinded(control_tlvs)) => {
+			PayloadV1::Forward(ForwardControlTlvsV1::Unblinded(control_tlvs)) => {
 				let write_adapter = ChaChaPolyWriteAdapter::new(self.1, &control_tlvs);
 				_encode_varint_length_prefixed_tlv!(w, { (4, write_adapter, required) })
 			},
-			Payload::Dummy { control_tlvs_authenticated: _ } => {
+			PayloadV1::Dummy { control_tlvs_authenticated: _ } => {
 				let write_adapter = ChaChaPolyWriteAdapter::new(self.1, &DummyTlv);
 				_encode_varint_length_prefixed_tlv!(w, { (4, write_adapter, required) })
 			},
-			Payload::Receive {
-				control_tlvs: ReceiveControlTlvs::Unblinded(control_tlvs),
+			PayloadV1::Receive {
+				control_tlvs: ReceiveControlTlvsV1::Unblinded(control_tlvs),
 				reply_path,
 				message,
 				control_tlvs_from_local_node: _,
@@ -413,7 +413,7 @@ impl<T: OnionMessageContents> Writeable for (Payload<T>, [u8; 32]) {
 // Uses the provided secret to simultaneously decode and decrypt the control TLVs and data TLV.
 impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 	ReadableArgs<(SharedSecret, &H, ReceiveAuthKey, &ExpandedKey, &L)>
-	for Payload<ParsedOnionMessageContents<<H as CustomOnionMessageHandler>::CustomMessage>>
+	for PayloadV1<ParsedOnionMessageContents<<H as CustomOnionMessageHandler>::CustomMessage>>
 {
 	fn read<R: Read>(
 		r: &mut R, args: (SharedSecret, &H, ReceiveAuthKey, &ExpandedKey, &L),
@@ -423,7 +423,7 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 		let v: BigSize = Readable::read(r)?;
 		let mut rd = FixedLengthReader::new(r, v.0);
 		let mut reply_path: Option<BlindedMessagePath> = None;
-		let mut read_adapter: Option<ChaChaTriPolyReadAdapter<ControlTlvs>> = None;
+		let mut read_adapter: Option<ChaChaTriPolyReadAdapter<ControlTlvsV1>> = None;
 		let rho = onion_utils::gen_rho_from_shared_secret(&encrypted_tlvs_ss.secret_bytes());
 		let read_adapter_args =
 			(rho, receive_tlvs_key.0, expanded_key.phantom_node_blinded_path_key);
@@ -468,21 +468,23 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 
 		match read_adapter {
 			None => return Err(DecodeError::InvalidValue),
-			Some(ChaChaTriPolyReadAdapter { readable: ControlTlvs::Forward(tlvs), used_aad }) => {
+			Some(ChaChaTriPolyReadAdapter { readable: ControlTlvsV1::Forward(tlvs), used_aad }) => {
 				if used_aad != TriPolyAADUsed::None || message_type.is_some() {
 					return Err(DecodeError::InvalidValue);
 				}
-				Ok(Payload::Forward(ForwardControlTlvs::Unblinded(tlvs)))
+				Ok(PayloadV1::Forward(ForwardControlTlvsV1::Unblinded(tlvs)))
 			},
-			Some(ChaChaTriPolyReadAdapter { readable: ControlTlvs::Dummy, used_aad }) => {
+			Some(ChaChaTriPolyReadAdapter { readable: ControlTlvsV1::Dummy, used_aad }) => {
 				if message_type.is_some() {
 					return Err(DecodeError::InvalidValue);
 				}
-				Ok(Payload::Dummy { control_tlvs_authenticated: used_aad != TriPolyAADUsed::None })
+				Ok(PayloadV1::Dummy {
+					control_tlvs_authenticated: used_aad != TriPolyAADUsed::None,
+				})
 			},
-			Some(ChaChaTriPolyReadAdapter { readable: ControlTlvs::Receive(tlvs), used_aad }) => {
-				Ok(Payload::Receive {
-					control_tlvs: ReceiveControlTlvs::Unblinded(tlvs),
+			Some(ChaChaTriPolyReadAdapter { readable: ControlTlvsV1::Receive(tlvs), used_aad }) => {
+				Ok(PayloadV1::Receive {
+					control_tlvs: ReceiveControlTlvsV1::Unblinded(tlvs),
 					reply_path,
 					message: message.ok_or(DecodeError::InvalidValue)?,
 					control_tlvs_from_local_node: used_aad == TriPolyAADUsed::First,
@@ -494,10 +496,10 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 }
 
 /// When reading a packet off the wire, we don't know a priori whether the packet is to be forwarded
-/// or received. Thus we read a `ControlTlvs` rather than reading a [`ForwardTlvs`] or
+/// or received. Thus we read a `ControlTlvsV1` rather than reading a [`ForwardTlvs`] or
 /// [`ReceiveTlvs`] directly. Also useful on the encoding side to keep forward and receive TLVs in
 /// the same iterator.
-pub(crate) enum ControlTlvs {
+pub(crate) enum ControlTlvsV1 {
 	/// This onion message is intended to be forwarded.
 	Forward(ForwardTlvs),
 	/// This onion message is a dummy, and is intended to be peeled by the final recipient.
@@ -506,7 +508,7 @@ pub(crate) enum ControlTlvs {
 	Receive(ReceiveTlvs),
 }
 
-impl Readable for ControlTlvs {
+impl Readable for ControlTlvsV1 {
 	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
 		_init_and_read_tlv_stream!(r, {
 			// Reasoning: Padding refers to filler data added to a packet to increase
@@ -529,10 +531,10 @@ impl Readable for ControlTlvs {
 
 		let payload_fmt = match (next_hop, next_blinding_override, is_dummy) {
 			(Some(hop), _, None) => {
-				ControlTlvs::Forward(ForwardTlvs { next_hop: hop, next_blinding_override })
+				ControlTlvsV1::Forward(ForwardTlvs { next_hop: hop, next_blinding_override })
 			},
-			(None, None, Some(())) => ControlTlvs::Dummy,
-			(None, None, None) => ControlTlvs::Receive(ReceiveTlvs { context }),
+			(None, None, Some(())) => ControlTlvsV1::Dummy,
+			(None, None, None) => ControlTlvsV1::Receive(ReceiveTlvs { context }),
 			_ => return Err(DecodeError::InvalidValue),
 		};
 
@@ -540,7 +542,7 @@ impl Readable for ControlTlvs {
 	}
 }
 
-impl Writeable for ControlTlvs {
+impl Writeable for ControlTlvsV1 {
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
 		match self {
 			Self::Forward(tlvs) => tlvs.write(w),
@@ -584,7 +586,7 @@ mod tests {
 		let handler = IgnoringMessageHandler {};
 		let expanded_key = ExpandedKey::new([4; 32]);
 		let logger = TestLogger::new();
-		let decoded: Result<Payload<ParsedOnionMessageContents<Infallible>>, DecodeError> =
+		let decoded: Result<PayloadV1<ParsedOnionMessageContents<Infallible>>, DecodeError> =
 			ReadableArgs::read(
 				&mut encoded_payload.as_slice(),
 				(shared_secret, &handler, receive_auth_key, &expanded_key, &logger),
