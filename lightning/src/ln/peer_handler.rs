@@ -2053,6 +2053,15 @@ impl<
 									Ok(x) => x,
 									Err(e) => {
 										match e {
+											// OMv2 requires malformed packets to be ignored. Preserve the connection
+											// even when framing or public-key decoding fails before dispatch.
+											(_, Some(msgs::OnionMessageV2::TYPE)) => {
+												log_trace!(
+													logger,
+													"Ignoring malformed OMv2 message"
+												);
+												continue;
+											},
 											// Note that to avoid re-entrancy we never call
 											// `do_attempt_write_data` from here, causing
 											// the messages enqueued here to not actually
@@ -2724,8 +2733,11 @@ impl<
 				onion_message_handler.handle_onion_message_v1(their_node_id, &msg);
 			},
 
-			// This variant is used for outbound encoding; OMv2 packet reception is not enabled.
-			Message::OnionMessageV2(_) => {},
+			Message::OnionMessageV2(msg) => {
+				self.message_handler
+					.onion_message_handler
+					.handle_onion_message_v2(their_node_id, &msg);
+			},
 
 			// Unknown messages:
 			Message::Unknown(type_id) if message.is_even() => {
