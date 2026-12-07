@@ -65,6 +65,7 @@ macro_rules! build_keys_helper {
 					rho,
 					unblinded_hop_opt,
 					$encrypted_payload,
+					msg_blinding_point,
 				);
 				(encrypted_data_ss, onion_packet_ss)
 			}};
@@ -113,7 +114,7 @@ pub(crate) fn construct_keys_for_onion_message_v1<'a, T, I, F>(
 	F: FnMut(SharedSecret, PublicKey, [u8; 32], Option<PublicKey>, Option<Vec<u8>>),
 {
 	let mut callback_wrapper =
-		|_, ss, pk, encrypted_payload_rho, unblinded_hop_data, encrypted_payload| {
+		|_, ss, pk, encrypted_payload_rho, unblinded_hop_data, encrypted_payload, _| {
 			callback(ss, pk, encrypted_payload_rho, unblinded_hop_data, encrypted_payload);
 		};
 	build_keys_helper!(session_priv, secp_ctx, callback_wrapper);
@@ -139,13 +140,37 @@ fn construct_keys_for_blinded_path<'a, T, I, F, H>(
 	T: secp256k1::Signing + secp256k1::Verification,
 	H: Borrow<PublicKey>,
 	I: Iterator<Item = H>,
-	F: FnMut(PublicKey, SharedSecret, PublicKey, [u8; 32], Option<H>, Option<Vec<u8>>),
+	F: FnMut(PublicKey, SharedSecret, PublicKey, [u8; 32], Option<H>, Option<Vec<u8>>, PublicKey),
 {
 	build_keys_helper!(session_priv, secp_ctx, callback);
 
 	for pk in unblinded_path {
 		build_keys_in_loop!(pk, false, None);
 	}
+}
+
+/// The route-blinding values needed to address a hop and encrypt its fixed routing slot.
+pub(crate) struct BlindedNodeKeys {
+	pub(crate) path_key: PublicKey,
+	pub(crate) blinded_node_id: PublicKey,
+	pub(crate) rho: [u8; 32],
+}
+
+/// Derives the path key, blinded node id, and hop encryption key for each sender-selected hop.
+/// Keeping these together lets fixed-size routing slots carry the next hop's explicit path key.
+pub(crate) fn construct_blinded_node_keys<T: secp256k1::Signing + secp256k1::Verification>(
+	secp_ctx: &Secp256k1<T>, hops: &[PublicKey], path_secret: &SecretKey,
+) -> Vec<BlindedNodeKeys> {
+	let mut keys = Vec::with_capacity(hops.len());
+	construct_keys_for_blinded_path(
+		secp_ctx,
+		hops.iter(),
+		path_secret,
+		|blinded_node_id, _, _, rho, _, _, path_key| {
+			keys.push(BlindedNodeKeys { path_key, blinded_node_id, rho });
+		},
+	);
+	keys
 }
 
 struct PublicKeyWithTlvs<W: Writeable> {
@@ -177,7 +202,7 @@ where
 			tlvs,
 		}),
 		session_priv,
-		|blinded_node_id, _, _, encrypted_payload_rho, unblinded_hop_data, _| {
+		|blinded_node_id, _, _, encrypted_payload_rho, unblinded_hop_data, _, _| {
 			let hop_data = unblinded_hop_data.unwrap();
 			blinded_hops.push(BlindedHop {
 				blinded_node_id,
