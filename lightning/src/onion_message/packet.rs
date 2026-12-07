@@ -14,7 +14,7 @@ use bitcoin::secp256k1::PublicKey;
 
 use super::async_payments::AsyncPaymentsMessage;
 use super::dns_resolution::DNSResolverMessage;
-use super::messenger::CustomOnionMessageHandler;
+use super::messenger::{CustomOnionMessageHandler, MAX_ONION_MESSAGE_V2_HOPS};
 use super::offers::OffersMessage;
 use crate::blinded_path::message::{
 	BlindedMessagePath, DummyTlv, ForwardTlvs, NextMessageHop, ReceiveTlvs,
@@ -39,6 +39,19 @@ use core::fmt;
 // V1_SMALL_PACKET_HOP_DATA_LEN if it fits, else V1_BIG_PACKET_HOP_DATA_LEN if it fits.
 pub(super) const V1_SMALL_PACKET_HOP_DATA_LEN: usize = 1300;
 pub(super) const V1_BIG_PACKET_HOP_DATA_LEN: usize = 32768;
+
+/// The plaintext routing data for one OMv2 hop is always 66 bytes.
+/// For forwarding, it contains the next node id (33 bytes) and next path key (33 bytes).
+/// For receiving, it contains a path id (32 bytes) and zero padding (34 bytes).
+pub(super) const V2_HOP_DATA_PLAINTEXT_LEN: usize = 66;
+/// Each OMv2 slot contains encrypted hop data and the next hop's 32-byte HMAC.
+/// The encrypted hop data is 82 bytes: 66 bytes of plaintext plus a 16-byte Poly1305 tag.
+pub(super) const V2_SLOT_LEN: usize = V2_HOP_DATA_PLAINTEXT_LEN + 16 + 32;
+/// The fixed routing header bounds forwarding work independently of application payload size.
+pub(super) const V2_ROUTING_HEADER_LEN: usize = MAX_ONION_MESSAGE_V2_HOPS * V2_SLOT_LEN;
+/// These payload sizes include padding and leave room for Lightning's message framing.
+pub(crate) const V2_PAYLOAD_LENGTHS: [usize; 9] =
+	[256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 64520];
 
 /// An OMv1 packet containing encrypted hop data for the next peer.
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -105,6 +118,48 @@ impl LengthReadable for PacketV1 {
 
 		let hmac = Readable::read(r)?;
 		Ok(PacketV1 { version, public_key, hop_data, hmac })
+	}
+}
+
+/// An OMv2 packet with a fixed routing header and separately encrypted application payload.
+/// The enclosing wire message's type and packet-length fields are not part of this structure.
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub struct PacketV2 {
+	/// The OMv2 packet format version, currently zero.
+	pub version: u8,
+	/// The route-blinding point for the node processing this packet.
+	pub path_key: PublicKey,
+	/// The ephemeral onion key for the node processing this packet.
+	pub public_key: PublicKey,
+	/// Eight fixed-size slots, encrypted with one Sphinx layer per hop.
+	pub routing_header: [u8; V2_ROUTING_HEADER_LEN],
+	/// The size-class-padded application payload, encrypted with one layer per hop.
+	pub e2e_payload: Vec<u8>,
+	/// Authenticates the routing header and end-to-end payload as seen by the current hop.
+	pub hmac: [u8; 32],
+}
+
+impl fmt::Debug for PacketV2 {
+	/// Keeps log entries small by omitting the encrypted routing header and payload bytes.
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		f.write_fmt(format_args!(
+			"Onion message v2 packet version {} with {} payload bytes and hmac {:?}",
+			self.version,
+			self.e2e_payload.len(),
+			&self.hmac[..]
+		))
+	}
+}
+
+impl Writeable for PacketV2 {
+	/// Writes the packet fields in protocol order, without adding enclosing message framing.
+	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+		self.version.write(writer)?;
+		self.path_key.write(writer)?;
+		self.public_key.write(writer)?;
+		writer.write_all(&self.routing_header)?;
+		writer.write_all(&self.e2e_payload)?;
+		self.hmac.write(writer)
 	}
 }
 
