@@ -79,7 +79,7 @@ pub fn do_test<L: Logger>(data: &[u8], logger: &L) {
 		let init = msgs::Init { features, networks: None, remote_network_address: None };
 
 		onion_messenger.peer_connected(peer_node_id, &init, false).unwrap();
-		onion_messenger.handle_onion_message(peer_node_id, &msg);
+		onion_messenger.handle_onion_message_v1(peer_node_id, &msg);
 	}
 }
 

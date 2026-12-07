@@ -222,7 +222,7 @@ impl RoutingMessageHandler for IgnoringMessageHandler {
 }
 
 impl OnionMessageHandler for IgnoringMessageHandler {
-	fn handle_onion_message(&self, _their_node_id: PublicKey, _msg: &msgs::OnionMessageV1) {}
+	fn handle_onion_message_v1(&self, _their_node_id: PublicKey, _msg: &msgs::OnionMessageV1) {}
 	fn next_onion_message_for_peer(&self, _peer_node_id: PublicKey) -> Option<msgs::OnionMessage> {
 		None
 	}
@@ -2803,7 +2803,7 @@ impl<
 			// Onion message:
 			Message::OnionMessageV1(msg) => {
 				let onion_message_handler = &self.message_handler.onion_message_handler;
-				onion_message_handler.handle_onion_message(their_node_id, &msg);
+				onion_message_handler.handle_onion_message_v1(their_node_id, &msg);
 			},
 
 			// Unknown messages:

@@ -2507,7 +2507,7 @@ impl<T: RoutingMessageHandler + ?Sized, R: Deref<Target = T>> RoutingMessageHand
 /// A handler for received [`OnionMessageV1`]s and for providing generated ones to send.
 pub trait OnionMessageHandler: BaseMessageHandler {
 	/// Handle an incoming `onion_message` message from the given peer.
-	fn handle_onion_message(&self, peer_node_id: PublicKey, msg: &OnionMessageV1);
+	fn handle_onion_message_v1(&self, peer_node_id: PublicKey, msg: &OnionMessageV1);
 
 	/// Returns the oldest outbound onion message for the given peer, or `None` if none are queued.
 	/// The returned variant identifies the wire version.
@@ -2522,8 +2522,8 @@ pub trait OnionMessageHandler: BaseMessageHandler {
 }
 
 impl<T: OnionMessageHandler + ?Sized, O: Deref<Target = T>> OnionMessageHandler for O {
-	fn handle_onion_message(&self, peer_node_id: PublicKey, msg: &OnionMessageV1) {
-		self.deref().handle_onion_message(peer_node_id, msg)
+	fn handle_onion_message_v1(&self, peer_node_id: PublicKey, msg: &OnionMessageV1) {
+		self.deref().handle_onion_message_v1(peer_node_id, msg)
 	}
 	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessage> {
 		self.deref().next_onion_message_for_peer(peer_node_id)
