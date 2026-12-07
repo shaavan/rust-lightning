@@ -2544,6 +2544,9 @@ pub trait OnionMessageHandler: BaseMessageHandler {
 	/// Handle an incoming `onion_message` message from the given peer.
 	fn handle_onion_message_v1(&self, peer_node_id: PublicKey, msg: &OnionMessageV1);
 
+	/// Handles an incoming OMv2 message. Handlers that do not implement OMv2 ignore it by default.
+	fn handle_onion_message_v2(&self, _peer_node_id: PublicKey, _msg: &OnionMessageV2) {}
+
 	/// Returns the oldest outbound onion message for the given peer, or `None` if none are queued.
 	/// The returned variant identifies the wire version, preserving queue order across versions.
 	///
@@ -2559,6 +2562,9 @@ pub trait OnionMessageHandler: BaseMessageHandler {
 impl<T: OnionMessageHandler + ?Sized, O: Deref<Target = T>> OnionMessageHandler for O {
 	fn handle_onion_message_v1(&self, peer_node_id: PublicKey, msg: &OnionMessageV1) {
 		self.deref().handle_onion_message_v1(peer_node_id, msg)
+	}
+	fn handle_onion_message_v2(&self, peer_node_id: PublicKey, msg: &OnionMessageV2) {
+		self.deref().handle_onion_message_v2(peer_node_id, msg)
 	}
 	fn next_onion_message_for_peer(&self, peer_node_id: PublicKey) -> Option<OnionMessage> {
 		self.deref().next_onion_message_for_peer(peer_node_id)
@@ -3648,6 +3654,19 @@ impl Writeable for OnionMessageV1 {
 		(onion_packet_len as u16).write(w)?;
 		self.onion_routing_packet.write(w)?;
 		Ok(())
+	}
+}
+
+impl LengthReadable for OnionMessageV2 {
+	/// Requires the length prefix to describe the entire packet, without trailing message fields.
+	fn read_from_fixed_length_buffer<R: LengthLimitedRead>(r: &mut R) -> Result<Self, DecodeError> {
+		let len: u16 = Readable::read(r)?;
+		if len as u64 != r.remaining_bytes() {
+			return Err(DecodeError::InvalidValue);
+		}
+		let onion_routing_packet =
+			onion_message::packet::PacketV2::read_from_fixed_length_buffer(r)?;
+		Ok(Self { onion_routing_packet })
 	}
 }
 

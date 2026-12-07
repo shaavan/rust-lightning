@@ -372,6 +372,9 @@ where
 		msgs::OnionMessageV1::TYPE => {
 			Ok(Message::OnionMessageV1(LengthReadable::read_from_fixed_length_buffer(buffer)?))
 		},
+		msgs::OnionMessageV2::TYPE => {
+			Ok(Message::OnionMessageV2(LengthReadable::read_from_fixed_length_buffer(buffer)?))
+		},
 		msgs::StartBatch::TYPE => {
 			Ok(Message::StartBatch(LengthReadable::read_from_fixed_length_buffer(buffer)?))
 		},
