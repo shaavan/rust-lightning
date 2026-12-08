@@ -512,3 +512,144 @@ fn sphinx_hmac_extension_preserves_v1_and_visits_hops_backwards() {
 	)
 	.is_err());
 }
+
+/// Makes the wire wrapper without relying on an incoming decoder, which is added later.
+fn v2_message(contents: CustomBytes) -> OnionMessageV2 {
+	OnionMessageV2 {
+		onion_routing_packet: create_onion_message_packet_v2(
+			&FixedEntropy::new(9, 10),
+			&Secp256k1::new(),
+			pubkey(1),
+			&[pubkey(2)],
+			contents,
+		)
+		.unwrap(),
+	}
+}
+
+/// Connection events are drained explicitly so tests can distinguish sending from forwarding.
+fn events(node: &TestMessenger) -> Vec<Event> {
+	let events = core::cell::RefCell::new(Vec::new());
+	node.process_pending_events(&|event| {
+		events.borrow_mut().push(event);
+		Ok(())
+	});
+	events.into_inner()
+}
+
+/// Type 515 and the bounded packet length must frame exactly the packet bytes.
+#[test]
+fn v2_wire_encoding_and_rejected_framing() {
+	use crate::ln::wire::Encode;
+	let message = v2_message(CustomBytes(vec![42]));
+	assert_eq!(OnionMessageV2::TYPE, 515);
+	let encoded = message.encode();
+	assert_eq!(u16::from_be_bytes([encoded[0], encoded[1]]) as usize, encoded.len() - 2);
+	assert_eq!(&encoded[2..], &message.onion_routing_packet.encode());
+	let mut malformed = message.clone();
+	malformed.onion_routing_packet.version = 1;
+	assert!(malformed.write(&mut Vec::new()).is_err());
+	malformed = message;
+	malformed.onion_routing_packet.e2e_payload.pop();
+	assert!(malformed.write(&mut Vec::new()).is_err());
+	let largest = v2_message(CustomBytes(vec![42; 64512]));
+	assert_eq!(largest.serialized_length() + 2, 65535);
+}
+
+/// Mixed versions must leave the queue in the order they were accepted.
+#[test]
+fn v2_sending_preserves_mixed_fifo_and_filters_on_connection() {
+	let peer = pubkey(2);
+	for (v1, v2) in [(true, false), (false, true), (true, true)] {
+		let node = messenger(1, peer);
+		let first: OnionMessage = v2_message(CustomBytes(vec![1])).into();
+		let last: OnionMessage = v2_message(CustomBytes(vec![3])).into();
+		node.enqueue_outbound_onion_message(first.clone(), peer, vec![]).unwrap();
+		node.send_onion_message_v1(
+			CustomBytes(vec![2]),
+			MessageSendInstructions::WithoutReplyPath { destination: Destination::Node(peer) },
+		)
+		.unwrap();
+		node.enqueue_outbound_onion_message(last.clone(), peer, vec![]).unwrap();
+		let queued: Vec<_> = node
+			.message_recipients
+			.lock()
+			.unwrap()
+			.get(&peer)
+			.unwrap()
+			.pending_messages()
+			.iter()
+			.cloned()
+			.collect();
+		let expected: Vec<_> = queued
+			.into_iter()
+			.filter(|message| match message {
+				OnionMessage::V1(_) => v1,
+				OnionMessage::V2(_) => v2,
+			})
+			.collect();
+		connect(&node, peer, v1, v2);
+		let actual: Vec<_> =
+			core::iter::from_fn(|| node.next_onion_message_for_peer(peer)).collect();
+		assert_eq!(actual, expected);
+		if v2 {
+			assert_eq!(actual.first(), Some(&first));
+			assert_eq!(actual.last(), Some(&last));
+		}
+	}
+}
+
+/// An unavailable initial peer requests a connection; unsupported negotiated peers reject sending.
+#[test]
+fn v2_send_connection_event_and_expiry() {
+	let peer = pubkey(2);
+	let node = messenger(1, peer);
+	let address = SocketAddress::TcpIpV4 { addr: [127, 0, 0, 1], port: 9735 };
+	node.message_router.path.lock().unwrap().first_node_addresses.push(address.clone());
+	assert_eq!(
+		node.send_onion_message_v2(CustomBytes(vec![42]), peer),
+		Ok(SendSuccess::BufferedAwaitingConnection(peer))
+	);
+	assert!(matches!(events(&node).as_slice(), [Event::ConnectionNeeded { node_id, addresses }]
+        if *node_id == peer && addresses == &vec![address]));
+	for _ in 0..=MAX_TIMER_TICKS {
+		node.timer_tick_occurred();
+	}
+	connect(&node, peer, true, true);
+	assert!(node.next_onion_message_for_peer(peer).is_none());
+	node.peer_disconnected(peer);
+	connect(&node, peer, true, false);
+	assert_eq!(
+		node.send_onion_message_v2(CustomBytes(vec![42]), peer),
+		Err(SendError::PathNotFound)
+	);
+	// The queue must also reject a version mismatch if the caller bypasses pathfinding.
+	assert_eq!(
+		node.enqueue_outbound_onion_message(v2_message(CustomBytes(vec![])).into(), peer, vec![]),
+		Err(SendError::InvalidFirstHop(peer))
+	);
+}
+
+/// V1 and V2 consume the same per-peer byte budget, and draining the queue restores capacity.
+#[test]
+fn v2_shares_buffer_limits_with_v1() {
+	let peer = pubkey(2);
+	let node = messenger(1, peer);
+	connect(&node, peer, true, true);
+	let message: OnionMessage = v2_message(CustomBytes(vec![42; 64512])).into();
+	let mut count = 0;
+	while node.enqueue_outbound_onion_message(message.clone(), peer, vec![]).is_ok() {
+		count += 1;
+		assert!(count <= 5, "the per-peer budget must bound the queue");
+	}
+	assert!(count > 0);
+	assert_eq!(
+		node.send_onion_message_v1(
+			CustomBytes(vec![]),
+			MessageSendInstructions::WithoutReplyPath { destination: Destination::Node(peer) }
+		),
+		Err(SendError::BufferFull)
+	);
+	while node.next_onion_message_for_peer(peer).is_some() {}
+	assert_eq!(node.send_onion_message_v2(CustomBytes(vec![]), peer), Ok(SendSuccess::Buffered));
+}
