@@ -1135,3 +1135,195 @@ fn v2_forwarding_drops_when_outbound_buffer_is_full() {
 	drop(queued);
 	assert!(events(&node).is_empty());
 }
+
+/// Moves queued packets across explicit links, including wire serialization at every hop.
+fn deliver_route(nodes: &[TestMessenger], route: &[usize]) {
+	use crate::util::ser::LengthReadable;
+	for pair in route.windows(2) {
+		let from = pair[0];
+		let to = pair[1];
+		while let Some(message) = nodes[from].next_onion_message_for_peer(pubkey(to as u8 + 1)) {
+			match message {
+				OnionMessage::V1(message) => {
+					let bytes = message.encode();
+					let decoded =
+						OnionMessageV1::read_from_fixed_length_buffer(&mut &bytes[..]).unwrap();
+					nodes[to].handle_onion_message_v1(pubkey(from as u8 + 1), &decoded);
+				},
+				OnionMessage::V2(message) => {
+					let bytes = message.encode();
+					assert!(bytes.len() + 2 <= 65535);
+					let decoded =
+						OnionMessageV2::read_from_fixed_length_buffer(&mut &bytes[..]).unwrap();
+					nodes[to].handle_onion_message_v2(pubkey(from as u8 + 1), &decoded);
+				},
+			}
+		}
+	}
+}
+
+/// Builds only the links on a sender-selected route; repeated nodes reuse the same messenger.
+fn network_for_route(route: &[usize]) -> Vec<TestMessenger> {
+	let destination = pubkey(*route.last().unwrap() as u8 + 1);
+	let nodes: Vec<_> =
+		(0..=*route.iter().max().unwrap()).map(|i| messenger(i as u8 + 1, destination)).collect();
+	nodes[0].message_router.path.lock().unwrap().intermediate_nodes =
+		route[1..route.len() - 1].iter().map(|i| pubkey(*i as u8 + 1)).collect();
+	for pair in route.windows(2) {
+		connect(&nodes[pair[0]], pubkey(pair[1] as u8 + 1), true, true);
+		connect(&nodes[pair[1]], pubkey(pair[0] as u8 + 1), true, true);
+	}
+	nodes
+}
+
+/// Exercise the complete sender-to-handler path at hop and payload boundaries, including cycles.
+#[test]
+fn v2_end_to_end_routes_and_payload_sizes() {
+	for route in [vec![0, 1], vec![0, 1, 2], (0..=8).collect(), vec![0, 1, 2, 3, 1, 2, 3, 1, 4]] {
+		for size in [0, 250, 251, 4096, 64512] {
+			let nodes = network_for_route(&route);
+			let receiver = *route.last().unwrap();
+			let contents = CustomBytes(vec![42; size]);
+			assert_eq!(
+				nodes[0].send_onion_message_v2(contents.clone(), pubkey(receiver as u8 + 1)),
+				Ok(SendSuccess::Buffered)
+			);
+			deliver_route(&nodes, &route);
+			for (index, node) in nodes.iter().enumerate() {
+				let received = node.custom_handler.deliveries.lock().unwrap();
+				if index == receiver {
+					assert_eq!(*received, vec![(contents.clone(), None, false)]);
+				} else {
+					assert!(received.is_empty());
+					assert!(node.custom_handler.parsed_types.lock().unwrap().is_empty());
+				}
+				assert!(node
+					.message_recipients
+					.lock()
+					.unwrap()
+					.values()
+					.all(|recipient| recipient.pending_messages().is_empty()));
+				assert!(events(node).is_empty());
+			}
+		}
+	}
+}
+
+/// Both versions remain usable together, and an application can send an explicit V2 response.
+#[test]
+fn v1_and_v2_coexist_and_v2_reply_is_explicit() {
+	let route = vec![0, 1, 2];
+	let nodes = network_for_route(&route);
+	nodes[0]
+		.send_onion_message_v1(
+			CustomBytes(vec![1]),
+			MessageSendInstructions::WithoutReplyPath { destination: Destination::Node(pubkey(3)) },
+		)
+		.unwrap();
+	nodes[0].send_onion_message_v2(CustomBytes(vec![2]), pubkey(3)).unwrap();
+	nodes[0]
+		.send_onion_message_v1(
+			CustomBytes(vec![3]),
+			MessageSendInstructions::WithoutReplyPath { destination: Destination::Node(pubkey(3)) },
+		)
+		.unwrap();
+	deliver_route(&nodes, &route);
+	assert_eq!(
+		*nodes[2].custom_handler.deliveries.lock().unwrap(),
+		vec![
+			(CustomBytes(vec![1]), None, false),
+			(CustomBytes(vec![2]), None, false),
+			(CustomBytes(vec![3]), None, false)
+		]
+	);
+	assert!(nodes[1].custom_handler.deliveries.lock().unwrap().is_empty());
+	*nodes[2].message_router.path.lock().unwrap() = OnionMessagePath {
+		intermediate_nodes: vec![pubkey(2)],
+		destination: Destination::Node(pubkey(1)),
+		first_node_addresses: vec![],
+	};
+	nodes[2].send_onion_message_v2(CustomBytes(vec![4]), pubkey(1)).unwrap();
+	deliver_route(&nodes, &[2, 1, 0]);
+	assert_eq!(
+		*nodes[0].custom_handler.deliveries.lock().unwrap(),
+		vec![(CustomBytes(vec![4]), None, false)]
+	);
+}
+
+/// Pending V2 traffic cannot exhaust the budget reserved for messages to connected peers.
+#[test]
+fn v2_pending_connection_budget_preserves_connected_capacity() {
+	let node = messenger(1, pubkey(2));
+	let message: OnionMessage = v2_message(CustomBytes(vec![42; 64512])).into();
+	let mut bytes = 0;
+	// Reserve valid keys 253 and 254 for the disconnected and connected capacity checks below.
+	'fill: for peer in 2..253 {
+		for _ in 0..5 {
+			match node.enqueue_outbound_onion_message(message.clone(), pubkey(peer), vec![]) {
+				Ok(_) => bytes += message.serialized_length(),
+				Err(SendError::BufferFull) => break 'fill,
+				result => panic!("unexpected enqueue result {:?}", result),
+			}
+		}
+	}
+	assert!(bytes >= MAX_PENDING_CONNECTION_BUFFER_SIZE);
+	assert!(bytes < MAX_TOTAL_BUFFER_SIZE);
+	assert_eq!(
+		node.enqueue_outbound_onion_message(message.clone(), pubkey(253), vec![]),
+		Err(SendError::BufferFull)
+	);
+	connect(&node, pubkey(254), true, true);
+	assert_eq!(
+		node.enqueue_outbound_onion_message(message, pubkey(254), vec![]),
+		Ok(SendSuccess::Buffered)
+	);
+}
+
+/// Independent maximum-size reference output checks eight slots and repeated-node routing together.
+#[test]
+fn v2_maximum_size_reference_route() {
+	use bitcoin::hex::FromHex;
+	let mut message = reference_message(include_str!("test_vectors/v2-max.hex"));
+	assert_eq!(message.serialized_length() + 2, 65535);
+	let ids = [0x42, 0x43, 0x44, 0x42, 0x43, 0x44, 0x42, 0x45];
+	let hashes = [
+		"3895fdc9b1709f6afceac618ebe308c0e8d73cc3bf17c611cb9b4c30d6d92418",
+		"f602a792561ab2e721e59b5c87d6f6014d1ae608e8bd8a2240251bc208d7e95b",
+		"70090aa6455f8e7b784014e0039ef56ba225764b8a8cba803ebcf86a8185a11c",
+		"410b2cb4dc5cd38b34efbad7df38ecda92e62990230725dc3710f136497ed9b3",
+		"8889ac8793ea30aa89164b88e29f90e06a5fbc55037f856a416951b921c3c253",
+		"2ea278b5f5db3e67749eb8d91eaab9a0ee195afbed9acef187162760bc7faa01",
+		"f70dc1af7af05a5226abbb4384025f4ed0505ea724853d358a889a901746749b",
+		"42a3cd379e38f0bd05b7ea7565eb1fc6115ebd3762a949003042283947330d00",
+	];
+	let mut previous = pubkey(0x41);
+	for (index, id) in ids.iter().enumerate() {
+		let mut wire = vec![2, 3];
+		wire.extend(message.encode());
+		assert_eq!(
+			Sha256::hash(&wire).to_byte_array().as_slice(),
+			Vec::<u8>::from_hex(hashes[index]).unwrap().as_slice()
+		);
+		let node = messenger(*id, pubkey(99));
+		match peel_onion_message_v2(
+			&message,
+			previous,
+			&node.secp_ctx,
+			&node.node_signer,
+			&node.custom_handler,
+		)
+		.unwrap()
+		{
+			PeeledOnionV2::Forward(next, forwarded) => {
+				assert!(index < 7);
+				assert_eq!(next, pubkey(ids[index + 1]));
+				message = forwarded;
+			},
+			PeeledOnionV2::Custom(contents) => {
+				assert_eq!(index, 7);
+				assert_eq!(contents, CustomBytes(b"maximum size".to_vec()));
+			},
+		}
+		previous = pubkey(*id);
+	}
+}
