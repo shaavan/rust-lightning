@@ -1327,6 +1327,32 @@ mod tests {
 		assert!(features2.requires_unknown_bits_from(&features1));
 	}
 
+	/// OMv2 occupies its assigned byte without implying OMv1 support.
+	#[test]
+	fn onion_message_v2_bits_and_contexts() {
+		let mut features = InitFeatures::empty();
+		features.set_onion_messages_v2_optional();
+		assert_eq!(features.le_flags(), &[0, 0, 0, 0, 0, 0, 0, 0, 2]);
+		assert!(features.supports_onion_messages_v2());
+		assert!(!features.requires_onion_messages_v2());
+		assert!(!features.supports_onion_messages_v1());
+		let node: NodeFeatures = features.to_context();
+		assert_eq!(node.le_flags(), features.le_flags());
+		assert!(node.supports_onion_messages_v2());
+		assert!(!node.requires_unknown_bits());
+		features.clear_onion_messages_v2();
+		assert!(!features.supports_onion_messages_v2());
+		features.set_onion_messages_v2_required();
+		assert_eq!(features.le_flags()[8], 1);
+		assert!(features.requires_onion_messages_v2());
+		assert!(features.supports_onion_messages_v2());
+		assert!(!features.requires_unknown_bits());
+		features.set_onion_messages_v1_optional();
+		features.clear_onion_messages_v2();
+		assert!(features.supports_onion_messages_v1());
+		assert!(!features.supports_onion_messages_v2());
+	}
+
 	#[test]
 	fn convert_to_context_with_relevant_flags() {
 		let mut init_features = InitFeatures::empty();

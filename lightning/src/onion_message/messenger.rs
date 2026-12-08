@@ -2826,3 +2826,7 @@ fn construct_onion_message_packet_v1<T: OnionMessageContents>(
 		hop_data_len,
 	)
 }
+
+#[cfg(test)]
+#[path = "messenger_tests.rs"]
+mod tests;
