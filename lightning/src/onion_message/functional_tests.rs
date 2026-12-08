@@ -1298,6 +1298,24 @@ fn intercept_offline_peer_oms() {
 	let destination = Destination::BlindedPath(blinded_path);
 	let instructions = MessageSendInstructions::WithoutReplyPath { destination };
 
+	// The peer is already connected but only supports V2. Drop the V1 message
+	// without emitting an interception event, which is intended for offline peers.
+	disconnect_peers(&nodes[1], &nodes[2]);
+	let mut features = InitFeatures::empty();
+	features.set_onion_messages_v2_optional();
+	let init = msgs::Init { features, networks: None, remote_network_address: None };
+	nodes[1].messenger.peer_connected(nodes[2].node_id, &init, false).unwrap();
+	assert!(release_events(&nodes[1]).is_empty());
+	nodes[0].messenger.send_onion_message_v1(message.clone(), instructions.clone()).unwrap();
+	let incoming = nodes[0]
+		.messenger
+		.next_onion_message_for_peer(nodes[1].node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
+	nodes[1].messenger.handle_onion_message_v1(nodes[0].node_id, &incoming);
+	assert!(release_events(&nodes[1]).is_empty());
+	assert!(nodes[1].messenger.next_onion_message_for_peer(nodes[2].node_id).is_none());
+
 	// Disconnect the peers to ensure we intercept the OM.
 	disconnect_peers(&nodes[1], &nodes[2]);
 	nodes[0].messenger.send_onion_message_v1(message, instructions).unwrap();
