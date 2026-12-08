@@ -14,7 +14,7 @@ use bitcoin::secp256k1::PublicKey;
 
 use super::async_payments::AsyncPaymentsMessage;
 use super::dns_resolution::DNSResolverMessage;
-use super::messenger::CustomOnionMessageHandler;
+use super::messenger::{CustomOnionMessageHandler, MAX_ONION_MESSAGE_V2_HOPS};
 use super::offers::OffersMessage;
 use crate::blinded_path::message::{
 	BlindedMessagePath, DummyTlv, ForwardTlvs, NextMessageHop, ReceiveTlvs,
@@ -36,13 +36,28 @@ use core::cmp;
 use core::fmt;
 
 // Per the spec, an onion message packet's `hop_data` field length should be
-// SMALL_PACKET_HOP_DATA_LEN if it fits, else BIG_PACKET_HOP_DATA_LEN if it fits.
-pub(super) const SMALL_PACKET_HOP_DATA_LEN: usize = 1300;
-pub(super) const BIG_PACKET_HOP_DATA_LEN: usize = 32768;
+// V1_SMALL_PACKET_HOP_DATA_LEN if it fits, else V1_BIG_PACKET_HOP_DATA_LEN if it fits.
+pub(super) const V1_SMALL_PACKET_HOP_DATA_LEN: usize = 1300;
+pub(super) const V1_BIG_PACKET_HOP_DATA_LEN: usize = 32768;
 
-/// Packet of hop data for next peer
+/// The plaintext routing data for one OMv2 hop is always 66 bytes.
+/// For forwarding, it contains the next node id (33 bytes) and next path key (33 bytes).
+/// For receiving, it contains a path id (32 bytes) and zero padding (34 bytes).
+pub(super) const V2_HOP_DATA_PLAINTEXT_LEN: usize = 66;
+/// Each OMv2 slot contains encrypted hop data and the next hop's 32-byte HMAC.
+/// The encrypted hop data is 82 bytes: 66 bytes of plaintext plus a 16-byte Poly1305 tag.
+pub(super) const V2_SLOT_LEN: usize = V2_HOP_DATA_PLAINTEXT_LEN + 16 + 32;
+/// The fixed routing header bounds forwarding work independently of application payload size.
+pub(super) const V2_ROUTING_HEADER_LEN: usize = MAX_ONION_MESSAGE_V2_HOPS * V2_SLOT_LEN;
+/// The packet fields outside the payload: version, two public keys, routing header, and HMAC.
+const V2_PACKET_FIXED_FIELDS_LEN: usize = 1 + 33 + 33 + V2_ROUTING_HEADER_LEN + 32;
+/// These payload sizes include padding and leave room for Lightning's message framing.
+pub(crate) const V2_PAYLOAD_LENGTHS: [usize; 9] =
+	[256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 64520];
+
+/// An OMv1 packet containing encrypted hop data for the next peer.
 #[derive(Clone, Hash, PartialEq, Eq)]
-pub struct Packet {
+pub struct PacketV1 {
 	/// Bolt 04 version number
 	pub version: u8,
 	/// A random sepc256k1 point, used to build the ECDH shared secret to decrypt hop_data
@@ -58,14 +73,14 @@ pub struct Packet {
 	pub hmac: [u8; 32],
 }
 
-impl onion_utils::Packet for Packet {
+impl onion_utils::Packet for PacketV1 {
 	type Data = Vec<u8>;
-	fn new(public_key: PublicKey, hop_data: Vec<u8>, hmac: [u8; 32]) -> Packet {
+	fn new(public_key: PublicKey, hop_data: Vec<u8>, hmac: [u8; 32]) -> PacketV1 {
 		Self { version: 0, public_key, hop_data, hmac }
 	}
 }
 
-impl fmt::Debug for Packet {
+impl fmt::Debug for PacketV1 {
 	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 		f.write_fmt(format_args!(
 			"Onion message packet version {} with hmac {:?}",
@@ -75,7 +90,7 @@ impl fmt::Debug for Packet {
 	}
 }
 
-impl Writeable for Packet {
+impl Writeable for PacketV1 {
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
 		self.version.write(w)?;
 		self.public_key.write(w)?;
@@ -85,7 +100,7 @@ impl Writeable for Packet {
 	}
 }
 
-impl LengthReadable for Packet {
+impl LengthReadable for PacketV1 {
 	fn read_from_fixed_length_buffer<R: LengthLimitedRead>(r: &mut R) -> Result<Self, DecodeError> {
 		const READ_BUFFER_SIZE: usize = 4096;
 		let hop_data_len = r.remaining_bytes().saturating_sub(66) as usize; // 1 (version) + 33 (pubkey) + 32 (HMAC) = 66
@@ -104,16 +119,134 @@ impl LengthReadable for Packet {
 		}
 
 		let hmac = Readable::read(r)?;
-		Ok(Packet { version, public_key, hop_data, hmac })
+		Ok(PacketV1 { version, public_key, hop_data, hmac })
+	}
+}
+
+/// An OMv2 packet with a fixed routing header and separately encrypted application payload.
+/// The enclosing wire message's type and packet-length fields are not part of this structure.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct PacketV2 {
+	/// The OMv2 packet format version, currently zero.
+	pub version: u8,
+	/// The route-blinding point for the node processing this packet.
+	pub path_key: PublicKey,
+	/// The ephemeral onion key for the node processing this packet.
+	pub public_key: PublicKey,
+	/// Eight fixed-size slots, encrypted with one Sphinx layer per hop.
+	pub routing_header: [u8; V2_ROUTING_HEADER_LEN],
+	/// The size-class-padded application payload, encrypted with one layer per hop.
+	pub e2e_payload: Vec<u8>,
+	/// Authenticates the routing header and end-to-end payload as seen by the current hop.
+	pub hmac: [u8; 32],
+}
+
+impl Writeable for PacketV2 {
+	/// Writes the packet fields in protocol order, without adding enclosing message framing.
+	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+		self.version.write(writer)?;
+		self.path_key.write(writer)?;
+		self.public_key.write(writer)?;
+		writer.write_all(&self.routing_header)?;
+		writer.write_all(&self.e2e_payload)?;
+		self.hmac.write(writer)
+	}
+}
+
+impl LengthReadable for PacketV2 {
+	/// Checks the fixed framing before allocating the bounded end-to-end payload.
+	fn read_from_fixed_length_buffer<R: LengthLimitedRead>(r: &mut R) -> Result<Self, DecodeError> {
+		let payload_len = r
+			.remaining_bytes()
+			.checked_sub(V2_PACKET_FIXED_FIELDS_LEN as u64)
+			.ok_or(DecodeError::InvalidValue)?;
+		if !V2_PAYLOAD_LENGTHS.iter().any(|len| *len as u64 == payload_len) {
+			return Err(DecodeError::InvalidValue);
+		}
+		let version = Readable::read(r)?;
+		if version != 0 {
+			return Err(DecodeError::UnknownVersion);
+		}
+		let path_key = Readable::read(r)?;
+		let public_key = Readable::read(r)?;
+		let mut routing_header = [0; V2_ROUTING_HEADER_LEN];
+		r.read_exact(&mut routing_header)?;
+		let mut e2e_payload = vec![0; payload_len as usize];
+		r.read_exact(&mut e2e_payload)?;
+		let hmac = Readable::read(r)?;
+		Ok(Self { version, path_key, public_key, routing_header, e2e_payload, hmac })
+	}
+}
+
+/// Decrypted routing instructions. The next HMAC determines whether these bytes describe a
+/// forwarding hop or a final hop, so their interpretation follows authentication of the whole slot.
+pub(super) struct HopDataV2(pub [u8; V2_HOP_DATA_PLAINTEXT_LEN]);
+
+impl Readable for HopDataV2 {
+	/// Reads the fixed plaintext without treating it as a TLV stream or adding a length prefix.
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		let mut bytes = [0; V2_HOP_DATA_PLAINTEXT_LEN];
+		r.read_exact(&mut bytes)?;
+		Ok(Self(bytes))
+	}
+}
+
+/// The application contents of a decrypted OMv2 payload for the final receiver.
+/// Routing instructions are carried separately in [`HopDataV2`]. Built-in application messages
+/// and OMv2 reply paths are unsupported by this payload type.
+pub(super) struct PayloadV2<T: OnionMessageContents> {
+	/// The custom message decoded by the application's handler.
+	pub(super) message: T,
+}
+
+impl<H: CustomOnionMessageHandler + ?Sized> LengthReadableArgs<&H> for PayloadV2<H::CustomMessage> {
+	/// Reads one custom application message within the declared TLV stream, ignoring payload padding.
+	fn read<R: LengthLimitedRead>(r: &mut R, handler: &H) -> Result<Self, DecodeError> {
+		let tlv_len: u16 = Readable::read(r)?;
+		if tlv_len as u64 > r.remaining_bytes() {
+			return Err(DecodeError::InvalidValue);
+		}
+		let mut tlvs = FixedLengthReader::new(r, tlv_len as u64);
+		let mut message_type = None;
+		let mut message = None;
+		decode_tlv_stream_with_custom_tlv_decode!(&mut tlvs, {}, |typ, reader: &mut _| {
+			// Bound the record length exposed to application parsers, including malformed records
+			// whose declared value extends past the enclosing stream.
+			if LengthLimitedRead::remaining_bytes(reader) > tlv_len as u64 {
+				return Err(DecodeError::InvalidValue);
+			}
+			if typ < 64 {
+				return Ok(false);
+			}
+			// Unknown application fields also count toward the one-payload limit.
+			if message_type.is_some() {
+				return Err(DecodeError::InvalidValue);
+			}
+			message_type = Some(typ);
+			if OffersMessage::is_known_type(typ)
+				|| AsyncPaymentsMessage::is_known_type(typ)
+				|| DNSResolverMessage::is_known_type(typ)
+			{
+				return Err(DecodeError::InvalidValue);
+			}
+			message = handler.read_custom_message(typ, reader)?;
+			// A recognized record must consume exactly its declared value, not a prefix of it.
+			if message.is_some() && LengthLimitedRead::remaining_bytes(reader) != 0 {
+				return Err(DecodeError::InvalidValue);
+			}
+			Ok(message.is_some())
+		});
+		tlvs.eat_remaining()?;
+		Ok(Self { message: message.ok_or(DecodeError::InvalidValue)? })
 	}
 }
 
 /// Onion message payloads contain "control" TLVs and "data" TLVs. Control TLVs are used to route
 /// the onion message from hop to hop and for path verification, whereas data TLVs contain the onion
 /// message content itself, such as an invoice request.
-pub(super) enum Payload<T: OnionMessageContents> {
+pub(super) enum PayloadV1<T: OnionMessageContents> {
 	/// This payload is for an intermediate hop.
-	Forward(ForwardControlTlvs),
+	Forward(ForwardControlTlvsV1),
 	/// This payload is a dummy hop, and is intended to be peeled.
 	Dummy {
 		/// The payload was authenticated with the additional key that was
@@ -125,25 +258,25 @@ pub(super) enum Payload<T: OnionMessageContents> {
 		/// Set if the sender marked the message as one it is forwarding on behalf of another node,
 		/// per the `forwarded_message` TLV in BOLT 4's `onionmsg_tlv`.
 		forwarded_message: Option<()>,
-		/// The [`ReceiveControlTlvs`] were authenticated with the [`ReceiveAuthKey`] which was
+		/// The [`ReceiveControlTlvsV1`] were authenticated with the [`ReceiveAuthKey`] which was
 		/// provided to [`ReadableArgs::read`].
 		control_tlvs_from_local_node: bool,
-		/// The [`ReceiveControlTlvs`] were authenticated with the
+		/// The [`ReceiveControlTlvsV1`] were authenticated with the
 		/// [`ExpandedKey::phantom_node_blinded_path_key`] which was provided to
 		/// [`ReadableArgs::read`].
 		/// Note that this is currently never actually read, but exists to signal the type of
 		/// authentication we can do.
 		#[allow(dead_code)]
 		control_tlvs_from_phantom_participant: bool,
-		control_tlvs: ReceiveControlTlvs,
+		control_tlvs: ReceiveControlTlvsV1,
 		reply_path: Option<BlindedMessagePath>,
 		message: T,
 	},
 }
 
-/// The contents of an [`OnionMessage`] as read from the wire.
+/// The contents of an [`OnionMessageV1`] as read from the wire.
 ///
-/// [`OnionMessage`]: crate::ln::msgs::OnionMessage
+/// [`OnionMessageV1`]: crate::ln::msgs::OnionMessageV1
 #[derive(Clone, Debug)]
 pub enum ParsedOnionMessageContents<T: OnionMessageContents> {
 	/// A message related to BOLT 12 Offers.
@@ -214,7 +347,7 @@ pub trait OnionMessageContents: Writeable + core::fmt::Debug {
 }
 
 /// Forward control TLVs in their blinded and unblinded form.
-pub(super) enum ForwardControlTlvs {
+pub(super) enum ForwardControlTlvsV1 {
 	/// If we're sending to a blinded path, the node that constructed the blinded path has provided
 	/// this hop's control TLVs, already encrypted into bytes.
 	Blinded(Vec<u8>),
@@ -226,22 +359,22 @@ pub(super) enum ForwardControlTlvs {
 }
 
 /// Receive control TLVs in their blinded and unblinded form.
-pub(super) enum ReceiveControlTlvs {
-	/// See [`ForwardControlTlvs::Blinded`].
+pub(super) enum ReceiveControlTlvsV1 {
+	/// See [`ForwardControlTlvsV1::Blinded`].
 	Blinded(Vec<u8>),
-	/// See [`ForwardControlTlvs::Unblinded`] and [`crate::blinded_path::message::ReceiveTlvs`].
+	/// See [`ForwardControlTlvsV1::Unblinded`] and [`crate::blinded_path::message::ReceiveTlvs`].
 	Unblinded(ReceiveTlvs),
 }
 
 // Uses the provided secret to simultaneously encode and encrypt the unblinded control TLVs.
-impl<T: OnionMessageContents> Writeable for (Payload<T>, [u8; 32]) {
+impl<T: OnionMessageContents> Writeable for (PayloadV1<T>, [u8; 32]) {
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
 		match &self.0 {
-			Payload::Forward(ForwardControlTlvs::Blinded(encrypted_bytes)) => {
+			PayloadV1::Forward(ForwardControlTlvsV1::Blinded(encrypted_bytes)) => {
 				_encode_varint_length_prefixed_tlv!(w, { (4, encrypted_bytes, required_vec) })
 			},
-			Payload::Receive {
-				control_tlvs: ReceiveControlTlvs::Blinded(encrypted_bytes),
+			PayloadV1::Receive {
+				control_tlvs: ReceiveControlTlvsV1::Blinded(encrypted_bytes),
 				forwarded_message,
 				reply_path,
 				message,
@@ -255,16 +388,16 @@ impl<T: OnionMessageContents> Writeable for (Payload<T>, [u8; 32]) {
 					(message.tlv_type(), message, required)
 				})
 			},
-			Payload::Forward(ForwardControlTlvs::Unblinded(control_tlvs)) => {
+			PayloadV1::Forward(ForwardControlTlvsV1::Unblinded(control_tlvs)) => {
 				let write_adapter = ChaChaPolyWriteAdapter::new(self.1, &control_tlvs);
 				_encode_varint_length_prefixed_tlv!(w, { (4, write_adapter, required) })
 			},
-			Payload::Dummy { control_tlvs_authenticated: _ } => {
+			PayloadV1::Dummy { control_tlvs_authenticated: _ } => {
 				let write_adapter = ChaChaPolyWriteAdapter::new(self.1, &DummyTlv);
 				_encode_varint_length_prefixed_tlv!(w, { (4, write_adapter, required) })
 			},
-			Payload::Receive {
-				control_tlvs: ReceiveControlTlvs::Unblinded(control_tlvs),
+			PayloadV1::Receive {
+				control_tlvs: ReceiveControlTlvsV1::Unblinded(control_tlvs),
 				forwarded_message,
 				reply_path,
 				message,
@@ -287,7 +420,7 @@ impl<T: OnionMessageContents> Writeable for (Payload<T>, [u8; 32]) {
 // Uses the provided secret to simultaneously decode and decrypt the control TLVs and data TLV.
 impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 	ReadableArgs<(SharedSecret, &H, ReceiveAuthKey, &ExpandedKey, &L)>
-	for Payload<ParsedOnionMessageContents<<H as CustomOnionMessageHandler>::CustomMessage>>
+	for PayloadV1<ParsedOnionMessageContents<<H as CustomOnionMessageHandler>::CustomMessage>>
 {
 	fn read<R: Read>(
 		r: &mut R, args: (SharedSecret, &H, ReceiveAuthKey, &ExpandedKey, &L),
@@ -297,7 +430,7 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 		let v: BigSize = Readable::read(r)?;
 		let mut rd = FixedLengthReader::new(r, v.0);
 		let mut reply_path: Option<BlindedMessagePath> = None;
-		let mut read_adapter: Option<ChaChaTriPolyReadAdapter<ControlTlvs>> = None;
+		let mut read_adapter: Option<ChaChaTriPolyReadAdapter<ControlTlvsV1>> = None;
 		let rho = onion_utils::gen_rho_from_shared_secret(&encrypted_tlvs_ss.secret_bytes());
 		let read_adapter_args =
 			(rho, receive_tlvs_key.0, expanded_key.phantom_node_blinded_path_key);
@@ -351,7 +484,7 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 
 		match read_adapter {
 			None => return Err(DecodeError::InvalidValue),
-			Some(ChaChaTriPolyReadAdapter { readable: ControlTlvs::Forward(tlvs), used_aad }) => {
+			Some(ChaChaTriPolyReadAdapter { readable: ControlTlvsV1::Forward(tlvs), used_aad }) => {
 				if used_aad != TriPolyAADUsed::None
 					|| message_type.is_some()
 					|| reply_path.is_some()
@@ -360,9 +493,9 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 				{
 					return Err(DecodeError::InvalidValue);
 				}
-				Ok(Payload::Forward(ForwardControlTlvs::Unblinded(tlvs)))
+				Ok(PayloadV1::Forward(ForwardControlTlvsV1::Unblinded(tlvs)))
 			},
-			Some(ChaChaTriPolyReadAdapter { readable: ControlTlvs::Dummy, used_aad }) => {
+			Some(ChaChaTriPolyReadAdapter { readable: ControlTlvsV1::Dummy, used_aad }) => {
 				if message_type.is_some()
 					|| reply_path.is_some()
 					|| forwarded_message.is_some()
@@ -370,11 +503,13 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 				{
 					return Err(DecodeError::InvalidValue);
 				}
-				Ok(Payload::Dummy { control_tlvs_authenticated: used_aad != TriPolyAADUsed::None })
+				Ok(PayloadV1::Dummy {
+					control_tlvs_authenticated: used_aad != TriPolyAADUsed::None,
+				})
 			},
-			Some(ChaChaTriPolyReadAdapter { readable: ControlTlvs::Receive(tlvs), used_aad }) => {
-				Ok(Payload::Receive {
-					control_tlvs: ReceiveControlTlvs::Unblinded(tlvs),
+			Some(ChaChaTriPolyReadAdapter { readable: ControlTlvsV1::Receive(tlvs), used_aad }) => {
+				Ok(PayloadV1::Receive {
+					control_tlvs: ReceiveControlTlvsV1::Unblinded(tlvs),
 					forwarded_message,
 					reply_path,
 					message: message.ok_or(DecodeError::InvalidValue)?,
@@ -387,10 +522,10 @@ impl<H: CustomOnionMessageHandler + ?Sized, L: Logger + ?Sized>
 }
 
 /// When reading a packet off the wire, we don't know a priori whether the packet is to be forwarded
-/// or received. Thus we read a `ControlTlvs` rather than reading a [`ForwardTlvs`] or
+/// or received. Thus we read a `ControlTlvsV1` rather than reading a [`ForwardTlvs`] or
 /// [`ReceiveTlvs`] directly. Also useful on the encoding side to keep forward and receive TLVs in
 /// the same iterator.
-pub(crate) enum ControlTlvs {
+pub(crate) enum ControlTlvsV1 {
 	/// This onion message is intended to be forwarded.
 	Forward(ForwardTlvs),
 	/// This onion message is a dummy, and is intended to be peeled by the final recipient.
@@ -399,7 +534,7 @@ pub(crate) enum ControlTlvs {
 	Receive(ReceiveTlvs),
 }
 
-impl Readable for ControlTlvs {
+impl Readable for ControlTlvsV1 {
 	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
 		_init_and_read_tlv_stream!(r, {
 			// Reasoning: Padding refers to filler data added to a packet to increase
@@ -422,10 +557,10 @@ impl Readable for ControlTlvs {
 
 		let payload_fmt = match (next_hop, next_blinding_override, is_dummy) {
 			(Some(hop), _, None) => {
-				ControlTlvs::Forward(ForwardTlvs { next_hop: hop, next_blinding_override })
+				ControlTlvsV1::Forward(ForwardTlvs { next_hop: hop, next_blinding_override })
 			},
-			(None, None, Some(())) => ControlTlvs::Dummy,
-			(None, None, None) => ControlTlvs::Receive(ReceiveTlvs { context }),
+			(None, None, Some(())) => ControlTlvsV1::Dummy,
+			(None, None, None) => ControlTlvsV1::Receive(ReceiveTlvs { context }),
 			_ => return Err(DecodeError::InvalidValue),
 		};
 
@@ -433,7 +568,7 @@ impl Readable for ControlTlvs {
 	}
 }
 
-impl Writeable for ControlTlvs {
+impl Writeable for ControlTlvsV1 {
 	fn write<W: Writer>(&self, w: &mut W) -> Result<(), io::Error> {
 		match self {
 			Self::Forward(tlvs) => tlvs.write(w),
@@ -479,7 +614,7 @@ mod tests {
 		let handler = IgnoringMessageHandler {};
 		let expanded_key = ExpandedKey::new([4; 32]);
 		let logger = TestLogger::new();
-		let decoded: Result<Payload<ParsedOnionMessageContents<Infallible>>, DecodeError> =
+		let decoded: Result<PayloadV1<ParsedOnionMessageContents<Infallible>>, DecodeError> =
 			ReadableArgs::read(
 				&mut encoded_payload.as_slice(),
 				(shared_secret, &handler, receive_auth_key, &expanded_key, &logger),
@@ -505,8 +640,8 @@ mod tests {
 			)));
 
 		for forwarded_message in [None, Some(())] {
-			let payload = Payload::Receive {
-				control_tlvs: ReceiveControlTlvs::Unblinded(ReceiveTlvs { context: None }),
+			let payload = PayloadV1::Receive {
+				control_tlvs: ReceiveControlTlvsV1::Unblinded(ReceiveTlvs { context: None }),
 				forwarded_message,
 				reply_path: None,
 				message: message.clone(),
@@ -515,14 +650,14 @@ mod tests {
 			};
 			let encoded = (payload, rho).encode();
 
-			let decoded: Payload<ParsedOnionMessageContents<Infallible>> = ReadableArgs::read(
+			let decoded: PayloadV1<ParsedOnionMessageContents<Infallible>> = ReadableArgs::read(
 				&mut encoded.as_slice(),
 				(shared_secret, &handler, receive_auth_key, &expanded_key, &logger),
 			)
 			.unwrap();
 
 			match decoded {
-				Payload::Receive { forwarded_message: decoded_marker, message, .. } => {
+				PayloadV1::Receive { forwarded_message: decoded_marker, message, .. } => {
 					assert_eq!(decoded_marker, forwarded_message);
 					assert!(matches!(
 						message,

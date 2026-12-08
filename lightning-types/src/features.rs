@@ -53,8 +53,10 @@
 //!   (see [BOLT-2](https://github.com/lightning/bolts/blob/master/02-peer-protocol.md#channel-establishment-v2) for more information).
 //! - `SimpleClose` - requires/supports simplified closing negotiation
 //!   (see [BOLT-2](https://github.com/lightning/bolts/blob/master/02-peer-protocol.md#closing-negotiation-closing_complete-and-closing_sig) for more information).
-//! - `OnionMessages` - requires/supports forwarding onion messages
+//! - `OnionMessagesV1` - requires/supports forwarding onion messages
 //!   (see [BOLT-4](https://github.com/lightning/bolts/blob/master/04-onion-routing.md#onion-messages) for more information).
+//! - `OnionMessagesV2` - requires/supports forwarding version 2 onion messages
+//!   (see [OMv2 proposal](https://github.com/lightning/bolts/pull/1367)).
 //! - `ChannelType` - node supports the channel_type field in open/accept
 //!   (see [BOLT-2](https://github.com/lightning/bolts/blob/master/02-peer-protocol.md) for more information).
 //! - `SCIDPrivacy` - supply channel aliases for routing
@@ -166,15 +168,17 @@ mod sealed {
 			// Byte 3
 			RouteBlinding | ShutdownAnySegwit | DualFund,
 			// Byte 4
-			Quiescence | OnionMessages,
+			Quiescence | OnionMessagesV1,
 			// Byte 5
 			AnchorZeroFeeCommitments | ProvideStorage | ChannelType | SCIDPrivacy,
 			// Byte 6
 			ZeroConf,
 			// Byte 7
 			Trampoline | SimpleClose | Splice,
-			// Byte 8 - 9
-			,,
+			// Byte 8
+			OnionMessagesV2,
+			// Byte 9
+			,
 			// Byte 10
 			Taproot,
 			// Byte 11 - 18
@@ -195,15 +199,17 @@ mod sealed {
 			// Byte 3
 			RouteBlinding | ShutdownAnySegwit | DualFund,
 			// Byte 4
-			Quiescence | OnionMessages,
+			Quiescence | OnionMessagesV1,
 			// Byte 5
 			AnchorZeroFeeCommitments | ProvideStorage | ChannelType | SCIDPrivacy,
 			// Byte 6
 			ZeroConf | Keysend,
 			// Byte 7
 			Trampoline | SimpleClose | Splice,
-			// Byte 8 - 9
-			,,
+			// Byte 8
+			OnionMessagesV2,
+			// Byte 9
+			,
 			// Byte 10
 			Taproot,
 			// Byte 11 - 18
@@ -607,14 +613,14 @@ mod sealed {
 	);
 	define_feature!(
 		39,
-		OnionMessages,
+		OnionMessagesV1,
 		[InitContext, NodeContext],
-		"Feature flags for `option_onion_messages`.",
-		set_onion_messages_optional,
-		set_onion_messages_required,
-		clear_onion_messages,
-		supports_onion_messages,
-		requires_onion_messages
+		"Feature flags for OMv1 (`option_onion_messages`).",
+		set_onion_messages_v1_optional,
+		set_onion_messages_v1_required,
+		clear_onion_messages_v1,
+		supports_onion_messages_v1,
+		requires_onion_messages_v1
 	);
 	define_feature!(
 		41,
@@ -725,10 +731,21 @@ mod sealed {
 		supports_splicing,
 		requires_splicing
 	);
-	// By default, allocate enough bytes to cover up to Splice. Update this as new features are
+	define_feature!(
+		65,
+		OnionMessagesV2,
+		[InitContext, NodeContext],
+		"Feature flags for `option_onion_messages_v2`.",
+		set_onion_messages_v2_optional,
+		set_onion_messages_v2_required,
+		clear_onion_messages_v2,
+		supports_onion_messages_v2,
+		requires_onion_messages_v2
+	);
+	// By default, allocate enough bytes to cover up to OnionMessagesV2. Update this as new features are
 	// added which we expect to appear commonly across contexts, letting the flags held inline grow
 	// rather than allocating for them.
-	pub(super) const MIN_FEATURES_ALLOCATION_BYTES: usize = 63_usize.div_ceil(8);
+	pub(super) const MIN_FEATURES_ALLOCATION_BYTES: usize = 65_usize.div_ceil(8);
 	define_feature!(
 		141, // The BOLTs PR used feature bit 40/41, so this staging bit was assigned +100
 		AnchorZeroFeeCommitmentsStaging,
@@ -1310,6 +1327,32 @@ mod tests {
 		assert!(features2.requires_unknown_bits_from(&features1));
 	}
 
+	/// OMv2 occupies its assigned byte without implying OMv1 support.
+	#[test]
+	fn onion_message_v2_bits_and_contexts() {
+		let mut features = InitFeatures::empty();
+		features.set_onion_messages_v2_optional();
+		assert_eq!(features.le_flags(), &[0, 0, 0, 0, 0, 0, 0, 0, 2]);
+		assert!(features.supports_onion_messages_v2());
+		assert!(!features.requires_onion_messages_v2());
+		assert!(!features.supports_onion_messages_v1());
+		let node: NodeFeatures = features.to_context();
+		assert_eq!(node.le_flags(), features.le_flags());
+		assert!(node.supports_onion_messages_v2());
+		assert!(!node.requires_unknown_bits());
+		features.clear_onion_messages_v2();
+		assert!(!features.supports_onion_messages_v2());
+		features.set_onion_messages_v2_required();
+		assert_eq!(features.le_flags()[8], 1);
+		assert!(features.requires_onion_messages_v2());
+		assert!(features.supports_onion_messages_v2());
+		assert!(!features.requires_unknown_bits());
+		features.set_onion_messages_v1_optional();
+		features.clear_onion_messages_v2();
+		assert!(features.supports_onion_messages_v1());
+		assert!(!features.supports_onion_messages_v2());
+	}
+
 	#[test]
 	fn convert_to_context_with_relevant_flags() {
 		let mut init_features = InitFeatures::empty();
@@ -1325,7 +1368,7 @@ mod tests {
 		init_features.set_anchors_zero_fee_htlc_tx_optional();
 		init_features.set_route_blinding_optional();
 		init_features.set_shutdown_any_segwit_optional();
-		init_features.set_onion_messages_optional();
+		init_features.set_onion_messages_v1_optional();
 		init_features.set_channel_type_optional();
 		init_features.set_scid_privacy_optional();
 		init_features.set_zero_conf_optional();

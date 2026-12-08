@@ -59,9 +59,9 @@ use crate::sign::EntropySource;
 use crate::sync::Mutex;
 use crate::util::ser::{Hostname, Readable, ReadableArgs, Writeable, Writer};
 
-/// A handler for an [`OnionMessage`] containing a DNS(SEC) query or a DNSSEC proof
+/// A handler for an [`OnionMessageV1`] containing a DNS(SEC) query or a DNSSEC proof
 ///
-/// [`OnionMessage`]: crate::ln::msgs::OnionMessage
+/// [`OnionMessageV1`]: crate::ln::msgs::OnionMessageV1
 pub trait DNSResolverMessageHandler {
 	/// Handle a [`DNSSECQuery`] message.
 	///

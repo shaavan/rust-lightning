@@ -42,9 +42,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[inline]
 /// Actual fuzz test, method signature and name are fixed
 pub fn do_test<L: Logger>(data: &[u8], logger: &L) {
+	do_test_v2(data, logger);
 	let mut reader = &data[..];
 	if let Ok(msg) =
-		<msgs::OnionMessage as LengthReadable>::read_from_fixed_length_buffer(&mut reader)
+		<msgs::OnionMessageV1 as LengthReadable>::read_from_fixed_length_buffer(&mut reader)
 	{
 		let mut secret_bytes = [1; 32];
 		secret_bytes[31] = 2;
@@ -75,11 +76,85 @@ pub fn do_test<L: Logger>(data: &[u8], logger: &L) {
 		};
 
 		let mut features = InitFeatures::empty();
-		features.set_onion_messages_optional();
+		features.set_onion_messages_v1_optional();
 		let init = msgs::Init { features, networks: None, remote_network_address: None };
 
 		onion_messenger.peer_connected(peer_node_id, &init, false).unwrap();
-		onion_messenger.handle_onion_message(peer_node_id, &msg);
+		onion_messenger.handle_onion_message_v1(peer_node_id, &msg);
+	}
+}
+
+/// Exercises bounded wire decoding and authenticated construction separately, so random bytes can
+/// reach application parsing and forwarding without first guessing a valid HMAC.
+fn do_test_v2<L: Logger>(data: &[u8], logger: &L) {
+	let secp = Secp256k1::new();
+	let secret = SecretKey::from_slice(&[42; 32]).unwrap();
+	let keys = KeyProvider { node_secret: secret, counter: AtomicU64::new(0) };
+	let peer = PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[43; 32]).unwrap());
+	let sender = PublicKey::from_secret_key(&secp, &SecretKey::from_slice(&[41; 32]).unwrap());
+	let messenger = OnionMessenger::new(
+		&keys,
+		&keys,
+		logger,
+		EmptyNodeIdLookUp {},
+		TestMessageRouter {},
+		IgnoringMessageHandler {},
+		IgnoringMessageHandler {},
+		IgnoringMessageHandler {},
+		TestCustomMessageHandler {},
+	);
+	let mut features = InitFeatures::empty();
+	features.set_onion_messages_v2_optional();
+	messenger
+		.peer_connected(
+			peer,
+			&msgs::Init { features, networks: None, remote_network_address: None },
+			false,
+		)
+		.unwrap();
+	if let Ok(message) = msgs::OnionMessageV2::read_from_fixed_length_buffer(&mut &data[..]) {
+		messenger.handle_onion_message_v2(sender, &message);
+	}
+	// Vary the application type as well as its bytes, including reserved built-in types.
+	let typ = match data.get(..2) {
+		Some(bytes) => u16::from_be_bytes([bytes[0], bytes[1]]) as u64,
+		None => CUSTOM_MESSAGE_TYPE,
+	};
+	let receiver = keys.get_node_id(Recipient::Node).unwrap();
+	let hops = if data.first().map_or(false, |byte| byte & 1 != 0) {
+		vec![receiver, peer]
+	} else {
+		vec![receiver]
+	};
+	let contents = FuzzV2Contents { typ, bytes: &data[..data.len().min(64512)] };
+	if let Ok(packet) = lightning::onion_message::messenger::create_onion_message_packet_v2(
+		&keys, &secp, sender, &hops, contents,
+	) {
+		messenger.handle_onion_message_v2(
+			sender,
+			&msgs::OnionMessageV2 { onion_routing_packet: packet },
+		);
+		let _ = messenger.next_onion_message_for_peer(peer);
+	}
+}
+
+/// The authenticated fuzz path preserves arbitrary application bytes rather than a fixed value.
+#[derive(Debug)]
+struct FuzzV2Contents<'a> {
+	typ: u64,
+	bytes: &'a [u8],
+}
+impl OnionMessageContents for FuzzV2Contents<'_> {
+	fn tlv_type(&self) -> u64 {
+		self.typ
+	}
+	fn msg_type(&self) -> &'static str {
+		"OMv2 fuzz contents"
+	}
+}
+impl Writeable for FuzzV2Contents<'_> {
+	fn write<W: Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+		writer.write_all(self.bytes)
 	}
 }
 
@@ -99,7 +174,7 @@ pub extern "C" fn onion_message_run(data: *const u8, datalen: usize) {
 struct TestMessageRouter {}
 
 impl MessageRouter for TestMessageRouter {
-	fn find_path(
+	fn find_path_v1(
 		&self, _sender: PublicKey, _peers: Vec<PublicKey>, destination: Destination,
 	) -> Result<OnionMessagePath, ()> {
 		Ok(OnionMessagePath {

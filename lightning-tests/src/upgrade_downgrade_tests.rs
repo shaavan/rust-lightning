@@ -69,7 +69,7 @@ use lightning::ln::msgs::ChannelMessageHandler as _;
 use lightning::ln::msgs::MessageSendEvent;
 use lightning::ln::splicing_tests::*;
 use lightning::ln::types::ChannelId;
-use lightning::onion_message::packet::Packet;
+use lightning::onion_message::packet::PacketV1;
 use lightning::sign::OutputSpender;
 use lightning::util::ser::{MaybeReadable, Writeable};
 use lightning::util::wallet_utils::WalletSourceSync;
@@ -740,13 +740,13 @@ fn do_upgrade_mid_htlc_forward(test: MidHtlcForwardCase) {
 	claim_payment(&nodes[0], &[&nodes[1], &nodes[2]], pay_preimage);
 }
 
-/// Constructs a dummy `OnionMessage` (current version) for use in serialization tests.
-fn dummy_onion_message() -> msgs::OnionMessage {
+/// Constructs a dummy `OnionMessageV1` (current version) for use in serialization tests.
+fn dummy_onion_message() -> msgs::OnionMessageV1 {
 	let pubkey =
 		PublicKey::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[42; 32]).unwrap());
-	msgs::OnionMessage {
+	msgs::OnionMessageV1 {
 		blinding_point: pubkey,
-		onion_routing_packet: Packet {
+		onion_routing_packet: PacketV1 {
 			version: 0,
 			public_key: pubkey,
 			hop_data: vec![1; 64],

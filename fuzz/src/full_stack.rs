@@ -170,7 +170,7 @@ impl Router for FuzzRouter {
 }
 
 impl MessageRouter for FuzzRouter {
-	fn find_path(
+	fn find_path_v1(
 		&self, _sender: PublicKey, _peers: Vec<PublicKey>, _destination: Destination,
 	) -> Result<OnionMessagePath, ()> {
 		unreachable!()

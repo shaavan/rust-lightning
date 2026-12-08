@@ -2037,11 +2037,11 @@ pub enum Event {
 		next_hop: NextMessageHop,
 		/// The onion message intended to be forwarded to the offline peer or via the unknown
 		/// channel once established.
-		message: msgs::OnionMessage,
+		message: msgs::OnionMessageV1,
 	},
 	/// Indicates that an onion message supporting peer has come online and any messages previously
 	/// stored for them (from [`Event::OnionMessageIntercepted`]s) should be forwarded to them by
-	/// calling [`OnionMessenger::forward_onion_message`].
+	/// calling [`OnionMessenger::forward_onion_message_v1`].
 	///
 	/// This event will only be generated if the `OnionMessenger` was initialized with
 	/// [`OnionMessenger::new_with_offline_peer_interception`], see its docs.
@@ -2051,7 +2051,7 @@ pub enum Event {
 	/// returning `Err(ReplayEvent ())`). It isn't useful on restart, as all peers are disconnected
 	/// across one and a fresh event is generated when the peer connects again.
 	///
-	/// [`OnionMessenger::forward_onion_message`]: crate::onion_message::messenger::OnionMessenger::forward_onion_message
+	/// [`OnionMessenger::forward_onion_message_v1`]: crate::onion_message::messenger::OnionMessenger::forward_onion_message_v1
 	/// [`OnionMessenger::new_with_offline_peer_interception`]: crate::onion_message::messenger::OnionMessenger::new_with_offline_peer_interception
 	OnionMessagePeerConnected {
 		/// The node id of the peer we just connected to, who advertises support for

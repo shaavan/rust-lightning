@@ -181,6 +181,7 @@ mod test {
 	use lightning::sign::{KeysManager, NodeSigner, ReceiveAuthKey, Recipient};
 	use lightning::types::features::InitFeatures;
 	use lightning::util::logger::Logger;
+	use lightning::util::test_utils::expect_onion_message_v1;
 
 	use std::sync::Mutex;
 	use std::time::{Duration, Instant, SystemTime};
@@ -204,7 +205,7 @@ mod test {
 
 	struct DirectlyConnectedRouter {}
 	impl MessageRouter for DirectlyConnectedRouter {
-		fn find_path(
+		fn find_path_v1(
 			&self, _sender: PublicKey, _peers: Vec<PublicKey>, destination: Destination,
 		) -> Result<OnionMessagePath, ()> {
 			Ok(OnionMessagePath {
@@ -290,7 +291,7 @@ mod test {
 	fn get_om_init() -> Init {
 		let mut init_msg =
 			Init { features: InitFeatures::empty(), networks: None, remote_network_address: None };
-		init_msg.features.set_onion_messages_optional();
+		init_msg.features.set_onion_messages_v1_optional();
 		init_msg
 	}
 
@@ -335,20 +336,31 @@ mod test {
 			.unwrap();
 		payer.pending_messages.lock().unwrap().extend(messages);
 
-		let query = payer_messenger.next_onion_message_for_peer(resolver_id).unwrap();
-		resolver_messenger.get_om().handle_onion_message(payer_id, &query);
+		let query = payer_messenger
+			.next_onion_message_for_peer(resolver_id)
+			.map(expect_onion_message_v1)
+			.unwrap();
+		resolver_messenger.get_om().handle_onion_message_v1(payer_id, &query);
 
-		assert!(resolver_messenger.get_om().next_onion_message_for_peer(payer_id).is_none());
+		assert!(resolver_messenger
+			.get_om()
+			.next_onion_message_for_peer(payer_id)
+			.map(expect_onion_message_v1)
+			.is_none());
 		let start = Instant::now();
 		let response = loop {
 			tokio::time::sleep(Duration::from_millis(10)).await;
-			if let Some(msg) = resolver_messenger.get_om().next_onion_message_for_peer(payer_id) {
+			if let Some(msg) = resolver_messenger
+				.get_om()
+				.next_onion_message_for_peer(payer_id)
+				.map(expect_onion_message_v1)
+			{
 				break msg;
 			}
 			assert!(start.elapsed() < Duration::from_secs(10), "Resolution took too long");
 		};
 
-		payer_messenger.handle_onion_message(resolver_id, &response);
+		payer_messenger.handle_onion_message_v1(resolver_id, &response);
 		let resolution = payer.resolved_uri.lock().unwrap().take().unwrap();
 		assert_eq!(resolution.0, name);
 		assert_eq!(resolution.1, payment_id);
@@ -402,20 +414,31 @@ mod test {
 			.unwrap();
 		payer.pending_messages.lock().unwrap().extend(messages);
 
-		let query = payer_messenger.next_onion_message_for_peer(resolver_id).unwrap();
-		resolver_messenger.get_om().handle_onion_message(payer_id, &query);
+		let query = payer_messenger
+			.next_onion_message_for_peer(resolver_id)
+			.map(expect_onion_message_v1)
+			.unwrap();
+		resolver_messenger.get_om().handle_onion_message_v1(payer_id, &query);
 
-		assert!(resolver_messenger.get_om().next_onion_message_for_peer(payer_id).is_none());
+		assert!(resolver_messenger
+			.get_om()
+			.next_onion_message_for_peer(payer_id)
+			.map(expect_onion_message_v1)
+			.is_none());
 		let start = Instant::now();
 		let response = loop {
 			tokio::time::sleep(Duration::from_millis(10)).await;
-			if let Some(msg) = resolver_messenger.get_om().next_onion_message_for_peer(payer_id) {
+			if let Some(msg) = resolver_messenger
+				.get_om()
+				.next_onion_message_for_peer(payer_id)
+				.map(expect_onion_message_v1)
+			{
 				break msg;
 			}
 			assert!(start.elapsed() < Duration::from_secs(10), "Resolution took too long");
 		};
 
-		payer_messenger.handle_onion_message(resolver_id, &response);
+		payer_messenger.handle_onion_message_v1(resolver_id, &response);
 		let (failed_name, failed_payment_id, definitely_unresolvable) =
 			payer.resolved_error.lock().unwrap().take().unwrap();
 		assert_eq!(failed_name, name);
@@ -487,8 +510,11 @@ mod test {
 			.unwrap();
 		payer.pending_messages.lock().unwrap().extend(messages);
 
-		let query = payer_messenger.next_onion_message_for_peer(resolver_id).unwrap();
-		resolver_messenger.handle_onion_message(payer_id, &query);
+		let query = payer_messenger
+			.next_onion_message_for_peer(resolver_id)
+			.map(expect_onion_message_v1)
+			.unwrap();
+		resolver_messenger.handle_onion_message_v1(payer_id, &query);
 
 		let start = Instant::now();
 		while resolver_state.pending_query_count.load(Ordering::Relaxed) != 0 {

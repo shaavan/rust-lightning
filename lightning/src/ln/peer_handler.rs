@@ -222,7 +222,7 @@ impl RoutingMessageHandler for IgnoringMessageHandler {
 }
 
 impl OnionMessageHandler for IgnoringMessageHandler {
-	fn handle_onion_message(&self, _their_node_id: PublicKey, _msg: &msgs::OnionMessage) {}
+	fn handle_onion_message_v1(&self, _their_node_id: PublicKey, _msg: &msgs::OnionMessageV1) {}
 	fn next_onion_message_for_peer(&self, _peer_node_id: PublicKey) -> Option<msgs::OnionMessage> {
 		None
 	}
@@ -1599,12 +1599,26 @@ impl<
 			if peer.should_buffer_onion_message() {
 				if let Some((peer_node_id, _)) = peer.their_node_id {
 					let handler = &self.message_handler.onion_message_handler;
-					if let Some(next_onion_message) =
-						handler.next_onion_message_for_peer(peer_node_id)
-					{
-						let msg = Message::OnionMessage(next_onion_message);
-						// OMs are delivered on a best-effort basis, drop if unsendable.
-						let _ = self.enqueue_message(peer, msg);
+					if let Some(message) = handler.next_onion_message_for_peer(peer_node_id) {
+						let message =
+							match message {
+								msgs::OnionMessage::V1(message) => {
+									Some(Message::OnionMessageV1(message))
+								},
+								msgs::OnionMessage::V2(message) => {
+									if peer.their_features.as_ref().map_or(false, |features| {
+										features.supports_onion_messages_v2()
+									}) {
+										Some(Message::OnionMessageV2(*message))
+									} else {
+										None
+									}
+								},
+							};
+						if let Some(message) = message {
+							// OMs are delivered on a best-effort basis, drop if unsendable.
+							let _ = self.enqueue_message(peer, message);
+						}
 					}
 				}
 			}
@@ -1825,8 +1839,8 @@ impl<
 
 	/// Append a message to a peer's pending outbound/write buffer
 	///
-	/// Returns `Err(())` if the message was too large to send (and was thus dropped). This may
-	/// result in us getting out of sync with the peer!
+	/// Returns `Err(())` if the message cannot be serialized or is too large to send and is dropped.
+	/// This may result in us getting out of sync with the peer!
 	fn enqueue_message(
 		&self, peer: &mut Peer, message: Message<CMH::CustomMessage>,
 	) -> Result<(), ()> {
@@ -2105,6 +2119,15 @@ impl<
 									Ok(x) => x,
 									Err(e) => {
 										match e {
+											// OMv2 requires malformed packets to be ignored. Preserve the connection
+											// even when framing or public-key decoding fails before dispatch.
+											(_, Some(msgs::OnionMessageV2::TYPE)) => {
+												log_trace!(
+													logger,
+													"Ignoring malformed OMv2 message"
+												);
+												continue;
+											},
 											// Note that to avoid re-entrancy we never call
 											// `do_attempt_write_data` from here, causing
 											// the messages enqueued here to not actually
@@ -2799,9 +2822,15 @@ impl<
 			},
 
 			// Onion message:
-			Message::OnionMessage(msg) => {
+			Message::OnionMessageV1(msg) => {
 				let onion_message_handler = &self.message_handler.onion_message_handler;
-				onion_message_handler.handle_onion_message(their_node_id, &msg);
+				onion_message_handler.handle_onion_message_v1(their_node_id, &msg);
+			},
+
+			Message::OnionMessageV2(msg) => {
+				self.message_handler
+					.onion_message_handler
+					.handle_onion_message_v2(their_node_id, &msg);
 			},
 
 			// Unknown messages:
@@ -4042,7 +4071,165 @@ mod tests {
 		}
 	}
 
+	/// A queue-backed handler exercises peer dispatch without involving onion decryption.
+	struct TestOnionMessageHandler {
+		inbound_v2: Mutex<Vec<msgs::OnionMessageV2>>,
+		features: InitFeatures,
+		outbound: Mutex<VecDeque<msgs::OnionMessage>>,
+	}
+	impl TestOnionMessageHandler {
+		/// Existing peer tests advertise no onion features unless the test opts in.
+		fn new() -> Self {
+			Self {
+				features: InitFeatures::empty(),
+				inbound_v2: Mutex::new(Vec::new()),
+				outbound: Mutex::new(VecDeque::new()),
+			}
+		}
+	}
+	impl BaseMessageHandler for TestOnionMessageHandler {
+		fn get_and_clear_pending_msg_events(&self) -> Vec<MessageSendEvent> {
+			Vec::new()
+		}
+		fn peer_disconnected(&self, _: PublicKey) {}
+		fn peer_connected(&self, _: PublicKey, _: &Init, _: bool) -> Result<(), ()> {
+			Ok(())
+		}
+		fn provided_node_features(&self) -> NodeFeatures {
+			NodeFeatures::empty()
+		}
+		fn provided_init_features(&self, _: PublicKey) -> InitFeatures {
+			self.features.clone()
+		}
+	}
+	impl OnionMessageHandler for TestOnionMessageHandler {
+		fn handle_onion_message_v1(&self, _: PublicKey, _: &msgs::OnionMessageV1) {}
+		fn handle_onion_message_v2(&self, _: PublicKey, message: &msgs::OnionMessageV2) {
+			self.inbound_v2.lock().unwrap().push(message.clone());
+		}
+		fn next_onion_message_for_peer(&self, _: PublicKey) -> Option<msgs::OnionMessage> {
+			self.outbound.lock().unwrap().pop_front()
+		}
+		fn timer_tick_occurred(&self) {}
+	}
+
+	/// Outbound V2 requires peer support and valid framing. Dropping an invalid message must
+	/// leave the connection ready to send the next valid message.
+	#[test]
+	fn omv2_outbound_dispatch_checks_support_and_framing() {
+		for supported in [false, true] {
+			for invalid_framing in [None, Some((1, 256)), Some((0, 255))] {
+				let mut cfgs = create_peermgr_cfgs(2);
+				if supported {
+					cfgs[1].onion_handler.features.set_onion_messages_v2_optional();
+				}
+				let peers = create_network(2, &cfgs);
+				let (fd_a, mut fd_b) = establish_connection(&peers[0], &peers[1]);
+				// Handshake traffic has already been exchanged; subsequent writes come from
+				// the messages this test places in the custom handler's queue.
+				fd_a.outbound_data.lock().unwrap().clear();
+				let packet = crate::onion_message::packet::PacketV2 {
+					version: 0,
+					path_key: test_utils::pubkey(2),
+					public_key: test_utils::pubkey(3),
+					routing_header: [0; 912],
+					e2e_payload: vec![0; 256],
+					hmac: [0; 32],
+				};
+				if let Some((version, payload_len)) = invalid_framing {
+					let mut invalid = packet.clone();
+					invalid.version = version;
+					invalid.e2e_payload.resize(payload_len, 0);
+					cfgs[0]
+						.onion_handler
+						.outbound
+						.lock()
+						.unwrap()
+						.push_back(msgs::OnionMessageV2 { onion_routing_packet: invalid }.into());
+					// A supporting peer reaches serialization, where invalid framing must be
+					// dropped without a panic. Nothing should be written to the socket.
+					peers[0].process_events();
+					assert!(fd_a.outbound_data.lock().unwrap().is_empty());
+					assert!(cfgs[0].onion_handler.outbound.lock().unwrap().is_empty());
+				}
+				cfgs[0]
+					.onion_handler
+					.outbound
+					.lock()
+					.unwrap()
+					.push_back(msgs::OnionMessageV2 { onion_routing_packet: packet }.into());
+				peers[0].process_events();
+				let bytes = core::mem::take(&mut *fd_a.outbound_data.lock().unwrap());
+				assert_eq!(!bytes.is_empty(), supported);
+				assert!(cfgs[0].onion_handler.outbound.lock().unwrap().is_empty());
+				if supported {
+					// Successful decryption also checks that dropping the previous message
+					// left the sender's encryption counters in sync with the receiver's.
+					peers[1].read_event(&mut fd_b, &bytes).unwrap();
+				}
+			}
+		}
+	}
+
+	/// A raw body bypasses the outbound encoder so malformed inputs can reach the peer decoder.
+	#[derive(Debug, PartialEq)]
+	struct MalformedV2(Vec<u8>);
+	impl Writeable for MalformedV2 {
+		fn write<W: crate::util::ser::Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+			writer.write_all(&self.0)
+		}
+	}
+	impl wire::Type for MalformedV2 {
+		fn type_id(&self) -> u16 {
+			515
+		}
+	}
+
+	/// A malformed V2 message must not disconnect the peer or desynchronize the next message.
+	#[test]
+	fn omv2_malformed_wire_message_keeps_connection() {
+		let mut cfgs = create_peermgr_cfgs(2);
+		cfgs[1].onion_handler.features.set_onion_messages_v2_optional();
+		let peers = create_network(2, &cfgs);
+		let (fd_a, mut fd_b) = establish_connection(&peers[0], &peers[1]);
+		fd_a.outbound_data.lock().unwrap().clear();
+		let valid = msgs::OnionMessageV2 {
+			onion_routing_packet: crate::onion_message::packet::PacketV2 {
+				version: 0,
+				path_key: test_utils::pubkey(2),
+				public_key: test_utils::pubkey(3),
+				routing_header: [0; 912],
+				e2e_payload: vec![0; 256],
+				hmac: [0; 32],
+			},
+		};
+		let body = valid.encode();
+		let mut unknown_version = body.clone();
+		unknown_version[2] = 1;
+		let mut invalid_key = body.clone();
+		invalid_key[3] = 0;
+		for malformed in [vec![0, 0], unknown_version, invalid_key] {
+			let encrypted = {
+				let map = peers[0].peers.read().unwrap();
+				let mut peer = map.get(&fd_a).unwrap().lock().unwrap();
+				peer.channel_encryptor
+					.encrypt_message(wire::Message::Custom(MalformedV2(malformed)))
+					.unwrap()
+			};
+			peers[1].read_event(&mut fd_b, &encrypted).unwrap();
+			assert!(!fd_b.disconnect.load(Ordering::Acquire));
+			assert!(cfgs[1].onion_handler.inbound_v2.lock().unwrap().is_empty());
+		}
+		// The next valid wire message is still decoded and dispatched after all malformed bodies.
+		cfgs[0].onion_handler.outbound.lock().unwrap().push_back(valid.clone().into());
+		peers[0].process_events();
+		let bytes = core::mem::take(&mut *fd_a.outbound_data.lock().unwrap());
+		peers[1].read_event(&mut fd_b, &bytes).unwrap();
+		assert_eq!(*cfgs[1].onion_handler.inbound_v2.lock().unwrap(), vec![valid]);
+	}
+
 	struct PeerManagerCfg {
+		onion_handler: TestOnionMessageHandler,
 		chan_handler: test_utils::TestChannelMessageHandler,
 		routing_handler: test_utils::TestRoutingMessageHandler,
 		custom_handler: TestCustomMessageHandler,
@@ -4137,6 +4324,7 @@ mod tests {
 				InitFeatures::from_le_bytes(feature_bits)
 			};
 			cfgs.push(PeerManagerCfg {
+				onion_handler: TestOnionMessageHandler::new(),
 				chan_handler: test_utils::TestChannelMessageHandler::new(
 					ChainHash::using_genesis_block(Network::Testnet),
 				),
@@ -4161,6 +4349,7 @@ mod tests {
 				InitFeatures::from_le_bytes(feature_bits)
 			};
 			cfgs.push(PeerManagerCfg {
+				onion_handler: TestOnionMessageHandler::new(),
 				chan_handler: test_utils::TestChannelMessageHandler::new(
 					ChainHash::using_genesis_block(Network::Testnet),
 				),
@@ -4182,6 +4371,7 @@ mod tests {
 			let features = InitFeatures::from_le_bytes(vec![0u8; 33]);
 			let network = ChainHash::from(&[i as u8; 32]);
 			cfgs.push(PeerManagerCfg {
+				onion_handler: TestOnionMessageHandler::new(),
 				chan_handler: test_utils::TestChannelMessageHandler::new(network),
 				logger: test_utils::TestLogger::new(),
 				routing_handler: test_utils::TestRoutingMessageHandler::new(),
@@ -4201,7 +4391,7 @@ mod tests {
 			let msg_handler = MessageHandler {
 				chan_handler: &cfgs[i].chan_handler,
 				route_handler: &cfgs[i].routing_handler,
-				onion_message_handler: IgnoringMessageHandler {},
+				onion_message_handler: &cfgs[i].onion_handler,
 				custom_message_handler: &cfgs[i].custom_handler,
 				send_only_message_handler: &cfgs[i].send_only_handler,
 			};
@@ -4222,7 +4412,7 @@ mod tests {
 		FileDescriptor,
 		&'a test_utils::TestChannelMessageHandler,
 		&'a test_utils::TestRoutingMessageHandler,
-		IgnoringMessageHandler,
+		&'a TestOnionMessageHandler,
 		&'a test_utils::TestLogger,
 		&'a TestCustomMessageHandler,
 		&'a test_utils::TestNodeSigner,
