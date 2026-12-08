@@ -4073,13 +4073,18 @@ mod tests {
 
 	/// A queue-backed handler exercises peer dispatch without involving onion decryption.
 	struct TestOnionMessageHandler {
+		inbound_v2: Mutex<Vec<msgs::OnionMessageV2>>,
 		features: InitFeatures,
 		outbound: Mutex<VecDeque<msgs::OnionMessage>>,
 	}
 	impl TestOnionMessageHandler {
 		/// Existing peer tests advertise no onion features unless the test opts in.
 		fn new() -> Self {
-			Self { features: InitFeatures::empty(), outbound: Mutex::new(VecDeque::new()) }
+			Self {
+				features: InitFeatures::empty(),
+				inbound_v2: Mutex::new(Vec::new()),
+				outbound: Mutex::new(VecDeque::new()),
+			}
 		}
 	}
 	impl BaseMessageHandler for TestOnionMessageHandler {
@@ -4099,6 +4104,9 @@ mod tests {
 	}
 	impl OnionMessageHandler for TestOnionMessageHandler {
 		fn handle_onion_message_v1(&self, _: PublicKey, _: &msgs::OnionMessageV1) {}
+		fn handle_onion_message_v2(&self, _: PublicKey, message: &msgs::OnionMessageV2) {
+			self.inbound_v2.lock().unwrap().push(message.clone());
+		}
 		fn next_onion_message_for_peer(&self, _: PublicKey) -> Option<msgs::OnionMessage> {
 			self.outbound.lock().unwrap().pop_front()
 		}
@@ -4161,6 +4169,63 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	/// A raw body bypasses the outbound encoder so malformed inputs can reach the peer decoder.
+	#[derive(Debug, PartialEq)]
+	struct MalformedV2(Vec<u8>);
+	impl Writeable for MalformedV2 {
+		fn write<W: crate::util::ser::Writer>(&self, writer: &mut W) -> Result<(), io::Error> {
+			writer.write_all(&self.0)
+		}
+	}
+	impl wire::Type for MalformedV2 {
+		fn type_id(&self) -> u16 {
+			515
+		}
+	}
+
+	/// A malformed V2 message must not disconnect the peer or desynchronize the next message.
+	#[test]
+	fn omv2_malformed_wire_message_keeps_connection() {
+		let mut cfgs = create_peermgr_cfgs(2);
+		cfgs[1].onion_handler.features.set_onion_messages_v2_optional();
+		let peers = create_network(2, &cfgs);
+		let (fd_a, mut fd_b) = establish_connection(&peers[0], &peers[1]);
+		fd_a.outbound_data.lock().unwrap().clear();
+		let valid = msgs::OnionMessageV2 {
+			onion_routing_packet: crate::onion_message::packet::PacketV2 {
+				version: 0,
+				path_key: test_utils::pubkey(2),
+				public_key: test_utils::pubkey(3),
+				routing_header: [0; 912],
+				e2e_payload: vec![0; 256],
+				hmac: [0; 32],
+			},
+		};
+		let body = valid.encode();
+		let mut unknown_version = body.clone();
+		unknown_version[2] = 1;
+		let mut invalid_key = body.clone();
+		invalid_key[3] = 0;
+		for malformed in [vec![0, 0], unknown_version, invalid_key] {
+			let encrypted = {
+				let map = peers[0].peers.read().unwrap();
+				let mut peer = map.get(&fd_a).unwrap().lock().unwrap();
+				peer.channel_encryptor
+					.encrypt_message(wire::Message::Custom(MalformedV2(malformed)))
+					.unwrap()
+			};
+			peers[1].read_event(&mut fd_b, &encrypted).unwrap();
+			assert!(!fd_b.disconnect.load(Ordering::Acquire));
+			assert!(cfgs[1].onion_handler.inbound_v2.lock().unwrap().is_empty());
+		}
+		// The next valid wire message is still decoded and dispatched after all malformed bodies.
+		cfgs[0].onion_handler.outbound.lock().unwrap().push_back(valid.clone().into());
+		peers[0].process_events();
+		let bytes = core::mem::take(&mut *fd_a.outbound_data.lock().unwrap());
+		peers[1].read_event(&mut fd_b, &bytes).unwrap();
+		assert_eq!(*cfgs[1].onion_handler.inbound_v2.lock().unwrap(), vec![valid]);
 	}
 
 	struct PeerManagerCfg {

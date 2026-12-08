@@ -63,7 +63,7 @@ type TestMessenger = OnionMessenger<
 	IgnoringMessageHandler,
 	IgnoringMessageHandler,
 	IgnoringMessageHandler,
-	IgnoringMessageHandler,
+	RecordingHandler,
 >;
 
 /// Builds an isolated messenger; tests explicitly connect only the peers they need.
@@ -84,7 +84,7 @@ fn messenger(id: u8, destination: PublicKey) -> TestMessenger {
 		IgnoringMessageHandler {},
 		IgnoringMessageHandler {},
 		IgnoringMessageHandler {},
-		IgnoringMessageHandler {},
+		RecordingHandler::new(),
 	)
 }
 
@@ -740,4 +740,398 @@ fn v2_shares_buffer_limits_with_v1() {
 	);
 	while node.next_onion_message_for_peer(peer).is_some() {}
 	assert_eq!(node.send_onion_message_v2(CustomBytes(vec![]), peer), Ok(SendSuccess::Buffered));
+}
+
+/// Records application delivery separately from parsing so relays can be checked for opacity.
+struct RecordingHandler {
+	deliveries: Mutex<Vec<(CustomBytes, Option<Vec<u8>>, bool)>>,
+	parsed_types: Mutex<Vec<u64>>,
+	response: Mutex<Option<ResponseInstruction>>,
+}
+impl RecordingHandler {
+	/// Starts without an automatic reply or expected application messages.
+	fn new() -> Self {
+		Self {
+			deliveries: Mutex::new(Vec::new()),
+			parsed_types: Mutex::new(Vec::new()),
+			response: Mutex::new(None),
+		}
+	}
+}
+impl CustomOnionMessageHandler for RecordingHandler {
+	type CustomMessage = CustomBytes;
+	fn handle_custom_message(
+		&self, message: CustomBytes, context: Option<Vec<u8>>, responder: Option<Responder>,
+	) -> Option<(CustomBytes, ResponseInstruction)> {
+		self.deliveries.lock().unwrap().push((message, context, responder.is_some()));
+		self.response
+			.lock()
+			.unwrap()
+			.take()
+			.map(|instructions| (CustomBytes(vec![99]), instructions))
+	}
+	fn read_custom_message<R: io::Read>(
+		&self, typ: u64, r: &mut R,
+	) -> Result<Option<CustomBytes>, msgs::DecodeError> {
+		self.parsed_types.lock().unwrap().push(typ);
+		if typ == 65 || typ == 4242 {
+			Ok(Some(CustomBytes(crate::io_extras::read_to_end(r)?)))
+		} else {
+			Ok(None)
+		}
+	}
+	fn release_pending_custom_messages(&self) -> Vec<(CustomBytes, MessageSendInstructions)> {
+		Vec::new()
+	}
+}
+
+/// Reads the proposal's complete wire encoding through the bounded message decoder.
+fn reference_message(hex: &str) -> OnionMessageV2 {
+	use crate::util::ser::LengthReadable;
+	use bitcoin::hex::FromHex;
+	let bytes = Vec::<u8>::from_hex(hex.trim()).unwrap();
+	assert_eq!(&bytes[..2], &[2, 3]);
+	OnionMessageV2::read_from_fixed_length_buffer(&mut &bytes[2..]).unwrap()
+}
+
+/// Each hop must reproduce the independently generated message expected by the next hop.
+#[test]
+fn v2_peeling_matches_proposal_hops() {
+	let messages = [
+		reference_message(include_str!("test_vectors/v2-direct.hex")),
+		reference_message(include_str!("test_vectors/v2-direct-hop-1.hex")),
+		reference_message(include_str!("test_vectors/v2-direct-hop-2.hex")),
+	];
+	for index in 0..3 {
+		let id = 0x42 + index as u8;
+		let node = messenger(id, pubkey(id + 1));
+		let peeled = peel_onion_message_v2(
+			&messages[index],
+			pubkey(id - 1),
+			&node.secp_ctx,
+			&node.node_signer,
+			&node.custom_handler,
+		)
+		.unwrap();
+		match peeled {
+			PeeledOnionV2::Forward(next, message) => {
+				assert!(index < 2);
+				assert_eq!(next, pubkey(id + 1));
+				assert_eq!(message, messages[index + 1]);
+				assert!(node.custom_handler.parsed_types.lock().unwrap().is_empty());
+			},
+			PeeledOnionV2::Custom(contents) => {
+				assert_eq!(index, 2);
+				assert_eq!(contents, CustomBytes(b"hello onion messages v2".to_vec()));
+			},
+		}
+	}
+}
+
+/// The independently authenticated negative examples must fail before application delivery.
+#[test]
+fn v2_rejects_proposal_negative_vectors() {
+	use crate::util::ser::LengthReadable;
+	use bitcoin::hex::FromHex;
+	for (fixture, node_id, peer_id) in [
+		(include_str!("test_vectors/v2-negative-0.hex"), 0x43, 0x42),
+		(include_str!("test_vectors/v2-negative-1.hex"), 0x42, 0x41),
+		(include_str!("test_vectors/v2-negative-2.hex"), 0x42, 0x41),
+		(include_str!("test_vectors/v2-negative-3.hex"), 0x42, 0x41),
+	] {
+		let node = messenger(node_id, pubkey(99));
+		let bytes = Vec::<u8>::from_hex(fixture.trim()).unwrap();
+		if let Ok(message) = OnionMessageV2::read_from_fixed_length_buffer(&mut &bytes[2..]) {
+			assert!(peel_onion_message_v2(
+				&message,
+				pubkey(peer_id),
+				&node.secp_ctx,
+				&node.node_signer,
+				&node.custom_handler
+			)
+			.is_err());
+			node.handle_onion_message_v2(pubkey(peer_id), &message);
+		}
+		assert!(node.custom_handler.deliveries.lock().unwrap().is_empty());
+		assert!(node.custom_handler.parsed_types.lock().unwrap().is_empty());
+		assert!(events(&node).is_empty());
+	}
+}
+
+/// Header and payload authentication must both be checked before decoding application contents.
+#[test]
+fn v2_rejects_tampered_packet_fields() {
+	let original = v2_message(CustomBytes(vec![42]));
+	let node = messenger(2, pubkey(3));
+	for field in 0..5 {
+		let mut message = original.clone();
+		let packet = &mut message.onion_routing_packet;
+		match field {
+			0 => packet.routing_header[0] ^= 1,
+			1 => packet.e2e_payload[0] ^= 1,
+			2 => packet.hmac[0] ^= 1,
+			3 => packet.path_key = pubkey(99),
+			_ => packet.public_key = pubkey(98),
+		}
+		assert!(peel_onion_message_v2(
+			&message,
+			pubkey(1),
+			&node.secp_ctx,
+			&node.node_signer,
+			&node.custom_handler
+		)
+		.is_err());
+	}
+	assert!(node.custom_handler.parsed_types.lock().unwrap().is_empty());
+}
+
+/// Incoming framing must reject mismatched lengths, unknown versions, and invalid curve points.
+#[test]
+fn v2_wire_decode_boundaries() {
+	use crate::util::ser::LengthReadable;
+	for size in V2_PAYLOAD_LENGTHS {
+		let mut message = v2_message(CustomBytes(vec![]));
+		message.onion_routing_packet.e2e_payload.resize(size, 0);
+		let bytes = message.encode();
+		assert_eq!(
+			OnionMessageV2::read_from_fixed_length_buffer(&mut &bytes[..]).unwrap(),
+			message
+		);
+	}
+	let original = v2_message(CustomBytes(vec![])).encode();
+	for index in [0, 1, 2, 3, 36] {
+		let mut bytes = original.clone();
+		bytes[index] = if index == 2 { 1 } else { 0 };
+		// Ensure even the high length byte changes, rather than accidentally testing valid input.
+		if bytes == original {
+			bytes[index] ^= 1;
+		}
+		assert!(OnionMessageV2::read_from_fixed_length_buffer(&mut &bytes[..]).is_err());
+	}
+	for len in [0, 1, 2, 68, original.len() - 1] {
+		assert!(OnionMessageV2::read_from_fixed_length_buffer(&mut &original[..len]).is_err());
+	}
+	let mut trailing = original;
+	trailing.push(0);
+	assert!(OnionMessageV2::read_from_fixed_length_buffer(&mut &trailing[..]).is_err());
+}
+
+/// TLV framing, canonical ordering, and the one-application-message rule hold without cryptography.
+#[test]
+fn v2_payload_parser_enforces_tlv_boundaries() {
+	let handler = RecordingHandler::new();
+	for bytes in [vec![0, 3, 65, 1, 42, 0, 0], vec![0, 5, 1, 0, 65, 1, 42]] {
+		let payload = PayloadV2::read(&mut &bytes[..], &handler).unwrap();
+		assert_eq!(payload.message, CustomBytes(vec![42]));
+	}
+	for bytes in [
+		vec![],
+		vec![0],
+		vec![0, 0],
+		vec![0, 4, 65, 2, 42],
+		vec![0, 3, 65, 2, 42],
+		vec![0, 4, 65, 0, 67, 0],
+		vec![0, 4, 65, 0, 65, 0],
+		vec![0, 4, 67, 0, 65, 0],
+		vec![0, 2, 64, 0],
+		vec![0, 2, 66, 0],
+		vec![0, 2, 68, 0],
+		vec![0, 2, 70, 0],
+		vec![0, 2, 67, 0],
+		vec![0, 3, 253, 0, 65],
+		vec![0, 4, 2, 0, 65, 0],
+		vec![0, 10, 65, 255, 255, 255, 255, 255, 255, 255, 255, 255],
+	] {
+		assert!(PayloadV2::read(&mut &bytes[..], &handler).is_err(), "accepted {:?}", bytes);
+	}
+}
+
+/// Forwarding cannot open a connection or deliver custom contents at an intermediate node.
+#[test]
+fn v2_forwarding_requires_connected_supporting_peer() {
+	let incoming = reference_message(include_str!("test_vectors/v2-direct.hex"));
+	let expected = reference_message(include_str!("test_vectors/v2-direct-hop-1.hex"));
+	for support in [None, Some(false), Some(true)] {
+		let node = messenger(0x42, pubkey(0x43));
+		if let Some(v2) = support {
+			connect(&node, pubkey(0x43), true, v2);
+		}
+		node.handle_onion_message_v2(pubkey(0x41), &incoming);
+		match support {
+			Some(true) => assert_eq!(
+				node.next_onion_message_for_peer(pubkey(0x43)),
+				Some(expected.clone().into())
+			),
+			_ => assert!(node.next_onion_message_for_peer(pubkey(0x43)).is_none()),
+		}
+		assert!(node.custom_handler.parsed_types.lock().unwrap().is_empty());
+		assert!(node.custom_handler.deliveries.lock().unwrap().is_empty());
+		assert!(events(&node).is_empty());
+	}
+}
+
+/// Direct reception supplies no context or responder and does not queue a returned V1 response.
+#[test]
+fn v2_custom_delivery_has_no_context_or_automatic_reply() {
+	let node = messenger(2, pubkey(1));
+	let reply = BlindedMessagePath::one_hop(
+		pubkey(1),
+		ReceiveAuthKey([42; 32]),
+		MessageContext::Custom(vec![]),
+		false,
+		&*node.entropy_source,
+		&node.secp_ctx,
+	);
+	*node.custom_handler.response.lock().unwrap() = Some(Responder::new(reply).respond());
+	node.handle_onion_message_v2(pubkey(1), &v2_message(CustomBytes(vec![42])));
+	assert_eq!(
+		*node.custom_handler.deliveries.lock().unwrap(),
+		vec![(CustomBytes(vec![42]), None, false)]
+	);
+	assert!(node.message_recipients.lock().unwrap().is_empty());
+	assert!(events(&node).is_empty());
+}
+
+/// Re-authenticates deliberate final-hop mutations so tests reach checks beyond the outer HMAC.
+fn authenticated_final_mutation(
+	mutate: impl FnOnce(&mut [u8; V2_HOP_DATA_PLAINTEXT_LEN], &mut Vec<u8>),
+) -> OnionMessageV2 {
+	let (path, keys, delta) = single_hop_keys();
+	let mut message = v2_message(CustomBytes(vec![42]));
+	let packet = &mut message.onion_routing_packet;
+	ChaCha20::new(Key::new(delta), Nonce::new([0; 12]), 0).apply_keystream(&mut packet.e2e_payload);
+	let mut hop_data = [0; V2_HOP_DATA_PLAINTEXT_LEN];
+	mutate(&mut hop_data, &mut packet.e2e_payload);
+	ChaCha20::new(Key::new(keys.rho), Nonce::new([0; 12]), 0)
+		.apply_keystream(&mut packet.routing_header);
+	let encrypted = ChaChaPolyWriteAdapter::new(path.rho, &WithoutLength(&hop_data[..])).encode();
+	packet.routing_header[..encrypted.len()].copy_from_slice(&encrypted);
+	ChaCha20::new(Key::new(keys.rho), Nonce::new([0; 12]), 0)
+		.apply_keystream(&mut packet.routing_header);
+	ChaCha20::new(Key::new(delta), Nonce::new([0; 12]), 0).apply_keystream(&mut packet.e2e_payload);
+	let mut hmac = HmacEngine::<Sha256>::new(&keys.mu);
+	hmac.input(&packet.routing_header);
+	hmac.input(&packet.e2e_payload);
+	packet.hmac = Hmac::from_engine(hmac).to_byte_array();
+	message
+}
+
+/// An authenticated final slot still needs zero routing padding; an unknown path id grants no context.
+#[test]
+fn v2_authenticated_final_padding_and_unknown_path_id() {
+	let node = messenger(2, pubkey(1));
+	let invalid = authenticated_final_mutation(|hop, _| hop[32] = 1);
+	assert!(peel_onion_message_v2(
+		&invalid,
+		pubkey(1),
+		&node.secp_ctx,
+		&node.node_signer,
+		&node.custom_handler
+	)
+	.is_err());
+	let unknown_path = authenticated_final_mutation(|hop, payload| {
+		hop[..32].fill(42);
+		// End-to-end padding has no application meaning and may contain nonzero bytes.
+		*payload.last_mut().unwrap() = 99;
+	});
+	node.handle_onion_message_v2(pubkey(1), &unknown_path);
+	assert_eq!(
+		*node.custom_handler.deliveries.lock().unwrap(),
+		vec![(CustomBytes(vec![42]), None, false)]
+	);
+	let builtin = authenticated_final_mutation(|_, payload| {
+		payload[..4].copy_from_slice(&[0, 2, 64, 0]);
+	});
+	node.custom_handler.parsed_types.lock().unwrap().clear();
+	node.handle_onion_message_v2(pubkey(1), &builtin);
+	assert!(node.custom_handler.parsed_types.lock().unwrap().is_empty());
+	assert_eq!(node.custom_handler.deliveries.lock().unwrap().len(), 1);
+}
+
+/// Recognizing only a prefix of a TLV value must not silently discard extra application bytes.
+#[test]
+fn v2_payload_parser_rejects_partial_custom_reads() {
+	struct PrefixHandler;
+	impl CustomOnionMessageHandler for PrefixHandler {
+		type CustomMessage = CustomBytes;
+		fn handle_custom_message(
+			&self, _: CustomBytes, _: Option<Vec<u8>>, _: Option<Responder>,
+		) -> Option<(CustomBytes, ResponseInstruction)> {
+			None
+		}
+		fn read_custom_message<R: io::Read>(
+			&self, _: u64, r: &mut R,
+		) -> Result<Option<CustomBytes>, msgs::DecodeError> {
+			let mut prefix = [0];
+			r.read_exact(&mut prefix)?;
+			Ok(Some(CustomBytes(prefix.to_vec())))
+		}
+		fn release_pending_custom_messages(&self) -> Vec<(CustomBytes, MessageSendInstructions)> {
+			vec![]
+		}
+	}
+	assert!(PayloadV2::read(&mut &[0, 4, 65, 2, 42, 43][..], &PrefixHandler).is_err());
+	let handler = RecordingHandler::new();
+	let oversized_record = [0, 10, 65, 255, 255, 255, 255, 255, 255, 255, 255, 255];
+	assert!(PayloadV2::read(&mut &oversized_record[..], &handler).is_err());
+	assert!(handler.parsed_types.lock().unwrap().is_empty());
+}
+
+/// Reuses the fixed fixture's secrets when crafting authenticated negative cases.
+fn single_hop_keys() -> (utils::BlindedNodeKeys, onion_utils::OnionKeys, [u8; 32]) {
+	let secp = Secp256k1::new();
+	let mut path = utils::construct_blinded_node_keys(
+		&secp,
+		&[pubkey(2)],
+		&SecretKey::from_slice(&[9; 32]).unwrap(),
+	);
+	let path = path.pop().unwrap();
+	let (keys, delta) = onion_utils::construct_onion_message_v2_keys(
+		&secp,
+		&[path.blinded_node_id],
+		&SecretKey::from_slice(&[10; 32]).unwrap(),
+	)
+	.pop()
+	.unwrap();
+	(path, keys, delta)
+}
+
+/// A valid outer HMAC cannot make an invalid Poly1305 routing-slot tag acceptable.
+#[test]
+fn v2_routing_slot_authentication_is_required() {
+	let node = messenger(2, pubkey(1));
+	let (_, keys, _) = single_hop_keys();
+	let mut message = v2_message(CustomBytes(vec![42]));
+	let packet = &mut message.onion_routing_packet;
+	packet.routing_header[81] ^= 1;
+	let mut hmac = HmacEngine::<Sha256>::new(&keys.mu);
+	hmac.input(&packet.routing_header);
+	hmac.input(&packet.e2e_payload);
+	packet.hmac = Hmac::from_engine(hmac).to_byte_array();
+	assert!(peel_onion_message_v2(
+		&message,
+		pubkey(1),
+		&node.secp_ctx,
+		&node.node_signer,
+		&node.custom_handler
+	)
+	.is_err());
+	assert!(node.custom_handler.parsed_types.lock().unwrap().is_empty());
+}
+
+/// Forwarding must respect the same per-peer budget as local sends, without connection events.
+#[test]
+fn v2_forwarding_drops_when_outbound_buffer_is_full() {
+	let node = messenger(0x42, pubkey(0x43));
+	connect(&node, pubkey(0x43), true, true);
+	let message: OnionMessage = v2_message(CustomBytes(vec![42; 64512])).into();
+	for _ in 0..5 {
+		node.enqueue_outbound_onion_message(message.clone(), pubkey(0x43), vec![]).unwrap();
+	}
+	let incoming = reference_message(include_str!("test_vectors/v2-direct.hex"));
+	node.handle_onion_message_v2(pubkey(0x41), &incoming);
+	let queued = node.message_recipients.lock().unwrap();
+	assert_eq!(queued.get(&pubkey(0x43)).unwrap().pending_messages().len(), 5);
+	drop(queued);
+	assert!(events(&node).is_empty());
 }
