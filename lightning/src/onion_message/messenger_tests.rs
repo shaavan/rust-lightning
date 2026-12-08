@@ -190,13 +190,13 @@ fn v2_builtin_routers_require_support_or_reachable_announcement() {
 	assert!(NullMessageRouter {}.find_path_v2(pubkey(1), vec![], pubkey(2)).is_err());
 }
 
-/// Capability negotiation must not enable advertisement before reception is implemented.
+/// Once reception is implemented, both init and node announcements advertise OMv2.
 #[test]
-fn v2_advertisement_is_deferred() {
+fn v2_advertisement_is_enabled_with_receiving() {
 	let node = messenger(1, pubkey(2));
 	assert!(node.provided_init_features(pubkey(2)).supports_onion_messages_v1());
-	assert!(!node.provided_init_features(pubkey(2)).supports_onion_messages_v2());
-	assert!(!node.provided_node_features().supports_onion_messages_v2());
+	assert!(node.provided_init_features(pubkey(2)).supports_onion_messages_v2());
+	assert!(node.provided_node_features().supports_onion_messages_v2());
 }
 
 /// Gossip-only destinations need both advertised support and an address we can connect to.
