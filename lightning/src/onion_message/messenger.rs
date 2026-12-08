@@ -10,6 +10,7 @@
 //! LDK sends, receives, and forwards onion messages via this [`OnionMessenger`], which lives here,
 //! as well as various types, traits, and utilities that it uses.
 
+use bitcoin::hashes::cmp::fixed_time_eq;
 use bitcoin::hashes::hmac::{Hmac, HmacEngine};
 use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::{Hash, HashEngine};
@@ -21,9 +22,9 @@ use super::offers::{OffersMessage, OffersMessageHandler};
 use super::packet::OnionMessageContents;
 use super::packet::ParsedOnionMessageContents;
 use super::packet::{
-	ForwardControlTlvsV1, PacketV1, PacketV2, PayloadV1, ReceiveControlTlvsV1,
-	V1_BIG_PACKET_HOP_DATA_LEN, V1_SMALL_PACKET_HOP_DATA_LEN, V2_HOP_DATA_PLAINTEXT_LEN,
-	V2_PAYLOAD_LENGTHS, V2_ROUTING_HEADER_LEN,
+	ForwardControlTlvsV1, HopDataV2, PacketV1, PacketV2, PayloadV1, PayloadV2,
+	ReceiveControlTlvsV1, V1_BIG_PACKET_HOP_DATA_LEN, V1_SMALL_PACKET_HOP_DATA_LEN,
+	V2_HOP_DATA_PLAINTEXT_LEN, V2_PAYLOAD_LENGTHS, V2_ROUTING_HEADER_LEN, V2_SLOT_LEN,
 };
 use crate::blinded_path::message::{
 	AsyncPaymentsContext, BlindedMessagePath, DNSResolverContext, ForwardTlvs, MessageContext,
@@ -31,7 +32,7 @@ use crate::blinded_path::message::{
 };
 use crate::blinded_path::utils;
 use crate::blinded_path::{IntroductionNode, NodeIdLookUp};
-use crate::crypto::streams::ChaChaPolyWriteAdapter;
+use crate::crypto::streams::{ChaChaPolyReadAdapter, ChaChaPolyWriteAdapter};
 use crate::events::{Event, EventHandler, EventsProvider, ReplayEvent};
 use crate::ln::msgs::{
 	self, BaseMessageHandler, MessageSendEvent, OnionMessage, OnionMessageHandler, OnionMessageV1,
@@ -43,7 +44,7 @@ use crate::sign::{EntropySource, NodeSigner, ReceiveAuthKey, Recipient};
 use crate::types::features::{InitFeatures, NodeFeatures};
 use crate::util::async_poll::{MultiResultFuturePoller, ResultFuture};
 use crate::util::logger::{Logger, WithContext};
-use crate::util::ser::{BigSize, WithoutLength, Writeable};
+use crate::util::ser::{BigSize, LengthReadableArgs, WithoutLength, Writeable};
 use crate::util::wakers::{Future, Notifier};
 use chacha20_poly1305::chacha20::{ChaCha20, Key, Nonce};
 
@@ -129,7 +130,7 @@ impl<
 	}
 }
 
-/// A sender, receiver and forwarder of [`OnionMessageV1`]s.
+/// A sender, receiver and forwarder of [`OnionMessageV1`]s and [`OnionMessageV2`]s.
 ///
 /// # Handling Messages
 ///
@@ -139,11 +140,19 @@ impl<
 /// * [`OffersMessageHandler`], for responding to [`InvoiceRequest`]s and paying [`Bolt12Invoice`]s
 /// * [`CustomOnionMessageHandler`], for handling user-defined message types
 ///
+/// OMv2 messages can be passed along to another peer or delivered to your
+/// [`CustomOnionMessageHandler`]. Your handler receives the message contents, but no verified
+/// information linking the message to a receiving path you created (`context` is `None`) and
+/// no return route it can use to reply (`responder` is `None`). This is because OMv2 blinded
+/// receiving paths and reply paths are not supported here.
+/// Built-in handlers, such as [`OffersMessageHandler`] for BOLT12, do not receive OMv2 messages.
+///
 /// # Sending Messages
 ///
 /// [`OnionMessageV1`]s are sent initially using [`OnionMessenger::send_onion_message_v1`]. When handling
 /// a message, the matched handler may return a response message which `OnionMessenger` will send
 /// on its behalf.
+/// Send OMv2 messages and explicit responses using [`Self::send_onion_message_v2`].
 ///
 /// # Example
 ///
@@ -365,6 +374,14 @@ impl OnionMessageRecipient {
 	fn supports_onion_messages_v1(&self) -> bool {
 		match self {
 			Self::ConnectedPeer(_, features) => features.supports_onion_messages_v1(),
+			Self::PendingConnection(..) => false,
+		}
+	}
+
+	/// Whether this recipient is connected and supports OMv2 messages.
+	fn supports_onion_messages_v2(&self) -> bool {
+		match self {
+			Self::ConnectedPeer(_, features) => features.supports_onion_messages_v2(),
 			Self::PendingConnection(..) => false,
 		}
 	}
@@ -1109,7 +1126,12 @@ pub trait CustomOnionMessageHandler {
 	/// If the provided `context` is `Some`, then the message was sent to a blinded path that we
 	/// created and was authenticated as such by the [`OnionMessenger`].
 	///
-	/// The returned [`Self::CustomMessage`], if any, is enqueued to be sent by [`OnionMessenger`].
+	/// For OMv1, a returned [`Self::CustomMessage`] is enqueued to be sent by [`OnionMessenger`].
+	///
+	/// For a directly received OMv2 message, `context` and `responder` are `None`. The automatic
+	/// response path sends OMv1 messages and is not used for OMv2, so any returned response is
+	/// ignored. To reply to an OMv2 message, send the response explicitly with
+	/// [`OnionMessenger::send_onion_message_v2`].
 	fn handle_custom_message(
 		&self, message: Self::CustomMessage, context: Option<Vec<u8>>, responder: Option<Responder>,
 	) -> Option<(Self::CustomMessage, ResponseInstruction)>;
@@ -1162,6 +1184,17 @@ pub enum PeeledOnionV1<T: OnionMessageContents> {
 	DNSResolver(DNSResolverMessage, Option<DNSResolverContext>, Option<BlindedMessagePath>),
 	/// Received custom onion message, with decrypted contents, context, and reply path
 	Custom(T, Option<Vec<u8>>, Option<BlindedMessagePath>),
+}
+
+/// An authenticated OMv2 message to forward or deliver to the custom message handler.
+/// Direct reception does not provide authenticated context or an OMv2 reply path.
+#[derive(Clone, Debug)]
+pub enum PeeledOnionV2<T: OnionMessageContents> {
+	/// The next node and the packet with this hop's encryption layers removed.
+	/// The caller must forward only if that node is connected and supports OMv2.
+	Forward(PublicKey, OnionMessageV2),
+	/// The custom message for this node, without context or a responder.
+	Custom(T),
 }
 
 /// Creates an [`OnionMessageV1`] with the given `contents` for sending to the destination of
@@ -1607,6 +1640,86 @@ pub fn peel_onion_message_v1<NS: NodeSigner, L: Logger, CMH: CustomOnionMessageH
 			Err(())
 		},
 	}
+}
+
+/// Authenticates and removes one OMv2 routing and application-payload encryption layer.
+///
+/// Rejects invalid framing, HMACs, routing-slot authentication, final-hop padding, and forwarding
+/// to this node or the sending peer. The caller must check that a forwarding destination is a
+/// connected OMv2 peer. Final payloads are decoded only through the custom handler; built-in
+/// application messages and reply paths are unsupported. Unknown path ids provide no context.
+pub fn peel_onion_message_v2<NS: NodeSigner, CMH: CustomOnionMessageHandler>(
+	msg: &OnionMessageV2, peer_node_id: PublicKey, secp_ctx: &Secp256k1<secp256k1::All>,
+	node_signer: NS, custom_handler: CMH,
+) -> Result<PeeledOnionV2<CMH::CustomMessage>, ()> {
+	let packet = &msg.onion_routing_packet;
+	if packet.version != 0 || !V2_PAYLOAD_LENGTHS.contains(&packet.e2e_payload.len()) {
+		return Err(());
+	}
+	let path_secret = node_signer.ecdh(Recipient::Node, &packet.path_key, None)?;
+	let mut blinding_factor = HmacEngine::<Sha256>::new(b"blinded_node_id");
+	blinding_factor.input(path_secret.as_ref());
+	let blinding_factor = Scalar::from_be_bytes(Hmac::from_engine(blinding_factor).to_byte_array())
+		.map_err(|_| ())?;
+	let onion_secret =
+		node_signer.ecdh(Recipient::Node, &packet.public_key, Some(&blinding_factor))?;
+	let (rho, mu) = onion_utils::gen_rho_mu_from_shared_secret(onion_secret.as_ref());
+	let mut hmac = HmacEngine::<Sha256>::new(&mu);
+	hmac.input(&packet.routing_header);
+	hmac.input(&packet.e2e_payload);
+	if !fixed_time_eq(&Hmac::from_engine(hmac).to_byte_array(), &packet.hmac) {
+		return Err(());
+	}
+
+	// The appended slot receives the continuing rho stream. Its bytes restore the next header's
+	// tail, matching the filler generated by the sender. No application TLVs are read by a relay.
+	let mut header = [0; V2_ROUTING_HEADER_LEN + V2_SLOT_LEN];
+	header[..V2_ROUTING_HEADER_LEN].copy_from_slice(&packet.routing_header);
+	ChaCha20::new(Key::new(rho), Nonce::new([0; 12]), 0).apply_keystream(&mut header);
+	let encrypted_hop_data_len = V2_SLOT_LEN - 32;
+	let mut encrypted_hop_data = &header[..encrypted_hop_data_len];
+	let hop_data = ChaChaPolyReadAdapter::<HopDataV2>::read(
+		&mut encrypted_hop_data,
+		onion_utils::gen_rho_from_shared_secret(path_secret.as_ref()),
+	)
+	.map_err(|_| ())?
+	.readable
+	.0;
+	let mut next_hmac = [0; 32];
+	next_hmac.copy_from_slice(&header[encrypted_hop_data_len..V2_SLOT_LEN]);
+	let delta = onion_utils::gen_delta_from_shared_secret(onion_secret.as_ref());
+	let mut e2e_payload = packet.e2e_payload.clone();
+	ChaCha20::new(Key::new(delta), Nonce::new([0; 12]), 0).apply_keystream(&mut e2e_payload);
+
+	if next_hmac == [0; 32] {
+		if hop_data[32..].iter().any(|byte| *byte != 0) {
+			return Err(());
+		}
+		// No OMv2 paths are published here, so even a nonzero path id cannot authenticate context
+		// or associate a reply. It is treated as an unknown path id, as required by the protocol.
+		let payload = PayloadV2::read(&mut &e2e_payload[..], &custom_handler).map_err(|_| ())?;
+		return Ok(PeeledOnionV2::Custom(payload.message));
+	}
+
+	let next_node_id = PublicKey::from_slice(&hop_data[..33]).map_err(|_| ())?;
+	let next_path_key = PublicKey::from_slice(&hop_data[33..]).map_err(|_| ())?;
+	if next_node_id == peer_node_id || next_node_id == node_signer.get_node_id(Recipient::Node)? {
+		return Err(());
+	}
+	let public_key =
+		onion_utils::next_hop_pubkey(secp_ctx, packet.public_key, onion_secret.as_ref())
+			.map_err(|_| ())?;
+	let mut routing_header = [0; V2_ROUTING_HEADER_LEN];
+	routing_header.copy_from_slice(&header[V2_SLOT_LEN..]);
+	let onion_routing_packet = PacketV2 {
+		version: 0,
+		path_key: next_path_key,
+		public_key,
+		routing_header,
+		e2e_payload,
+		hmac: next_hmac,
+	};
+	Ok(PeeledOnionV2::Forward(next_node_id, OnionMessageV2 { onion_routing_packet }))
 }
 
 macro_rules! drop_handled_events_and_abort {
@@ -2146,6 +2259,24 @@ impl<
 		}
 	}
 
+	/// Forwards OMv2 only to an already connected, supporting peer, using the shared buffer limits.
+	/// Unlike initial sending, forwarding cannot request a connection or emit an interception event.
+	fn enqueue_forwarded_onion_message_v2(
+		&self, message: OnionMessageV2, peer_node_id: PublicKey,
+	) -> Result<(), SendError> {
+		let mut recipients = self.message_recipients.lock().unwrap();
+		if outbound_buffer_full(&peer_node_id, false, &recipients) {
+			return Err(SendError::BufferFull);
+		}
+		match recipients.get_mut(&peer_node_id) {
+			Some(recipient) if recipient.supports_onion_messages_v2() => {
+				recipient.enqueue_message(message.into());
+				Ok(())
+			},
+			_ => Err(SendError::InvalidFirstHop(peer_node_id)),
+		}
+	}
+
 	#[cfg(any(test, feature = "_test_utils"))]
 	pub fn send_onion_message_v1_using_path<T: OnionMessageContents>(
 		&self, path: OnionMessagePath, contents: T, reply_path: Option<BlindedMessagePath>,
@@ -2547,12 +2678,14 @@ impl<
 	fn provided_node_features(&self) -> NodeFeatures {
 		let mut features = NodeFeatures::empty();
 		features.set_onion_messages_v1_optional();
+		features.set_onion_messages_v2_optional();
 		features | self.dns_resolver_handler.provided_node_features()
 	}
 
 	fn provided_init_features(&self, _their_node_id: PublicKey) -> InitFeatures {
 		let mut features = InitFeatures::empty();
 		features.set_onion_messages_v1_optional();
+		features.set_onion_messages_v2_optional();
 		features
 	}
 
@@ -2760,6 +2893,34 @@ impl<
 			if let OnionMessageRecipient::PendingConnection(_, None, ticks) = recipient {
 				*ticks += 1;
 			}
+		}
+	}
+
+	/// Peels an authenticated OMv2 message and either relays it or delivers its custom contents.
+	fn handle_onion_message_v2(&self, peer_node_id: PublicKey, msg: &OnionMessageV2) {
+		let logger = WithContext::from(&self.logger, Some(peer_node_id), None, None);
+		match peel_onion_message_v2(
+			msg,
+			peer_node_id,
+			&self.secp_ctx,
+			&self.node_signer,
+			&self.custom_handler,
+		) {
+			Ok(PeeledOnionV2::Forward(next_node_id, message)) => {
+				if let Err(error) = self.enqueue_forwarded_onion_message_v2(message, next_node_id) {
+					log_trace!(
+						logger,
+						"Dropping OMv2 message that cannot be forwarded: {:?}",
+						error
+					);
+				}
+			},
+			Ok(PeeledOnionV2::Custom(message)) => {
+				// Direct delivery provides neither authenticated context nor a reply path. A handler
+				// can send an explicit OMv2 response; automatic replies are not supported.
+				let _ = self.custom_handler.handle_custom_message(message, None, None);
+			},
+			Err(()) => log_trace!(logger, "Ignoring invalid or unsupported OMv2 message"),
 		}
 	}
 
