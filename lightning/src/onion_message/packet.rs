@@ -49,6 +49,8 @@ pub(super) const V2_HOP_DATA_PLAINTEXT_LEN: usize = 66;
 pub(super) const V2_SLOT_LEN: usize = V2_HOP_DATA_PLAINTEXT_LEN + 16 + 32;
 /// The fixed routing header bounds forwarding work independently of application payload size.
 pub(super) const V2_ROUTING_HEADER_LEN: usize = MAX_ONION_MESSAGE_V2_HOPS * V2_SLOT_LEN;
+/// The packet fields outside the payload: version, two public keys, routing header, and HMAC.
+const V2_PACKET_FIXED_FIELDS_LEN: usize = 1 + 33 + 33 + V2_ROUTING_HEADER_LEN + 32;
 /// These payload sizes include padding and leave room for Lightning's message framing.
 pub(crate) const V2_PAYLOAD_LENGTHS: [usize; 9] =
 	[256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 64520];
@@ -160,6 +162,94 @@ impl Writeable for PacketV2 {
 		writer.write_all(&self.routing_header)?;
 		writer.write_all(&self.e2e_payload)?;
 		self.hmac.write(writer)
+	}
+}
+
+impl LengthReadable for PacketV2 {
+	/// Checks the fixed framing before allocating the bounded end-to-end payload.
+	fn read_from_fixed_length_buffer<R: LengthLimitedRead>(r: &mut R) -> Result<Self, DecodeError> {
+		let payload_len = r
+			.remaining_bytes()
+			.checked_sub(V2_PACKET_FIXED_FIELDS_LEN as u64)
+			.ok_or(DecodeError::InvalidValue)?;
+		if !V2_PAYLOAD_LENGTHS.iter().any(|len| *len as u64 == payload_len) {
+			return Err(DecodeError::InvalidValue);
+		}
+		let version = Readable::read(r)?;
+		if version != 0 {
+			return Err(DecodeError::UnknownVersion);
+		}
+		let path_key = Readable::read(r)?;
+		let public_key = Readable::read(r)?;
+		let mut routing_header = [0; V2_ROUTING_HEADER_LEN];
+		r.read_exact(&mut routing_header)?;
+		let mut e2e_payload = vec![0; payload_len as usize];
+		r.read_exact(&mut e2e_payload)?;
+		let hmac = Readable::read(r)?;
+		Ok(Self { version, path_key, public_key, routing_header, e2e_payload, hmac })
+	}
+}
+
+/// Decrypted routing instructions. The next HMAC determines whether these bytes describe a
+/// forwarding hop or a final hop, so their interpretation follows authentication of the whole slot.
+pub(super) struct HopDataV2(pub [u8; V2_HOP_DATA_PLAINTEXT_LEN]);
+
+impl Readable for HopDataV2 {
+	/// Reads the fixed plaintext without treating it as a TLV stream or adding a length prefix.
+	fn read<R: Read>(r: &mut R) -> Result<Self, DecodeError> {
+		let mut bytes = [0; V2_HOP_DATA_PLAINTEXT_LEN];
+		r.read_exact(&mut bytes)?;
+		Ok(Self(bytes))
+	}
+}
+
+/// The application contents of a decrypted OMv2 payload for the final receiver.
+/// Routing instructions are carried separately in [`HopDataV2`]. Built-in application messages
+/// and OMv2 reply paths are unsupported by this payload type.
+pub(super) struct PayloadV2<T: OnionMessageContents> {
+	/// The custom message decoded by the application's handler.
+	pub(super) message: T,
+}
+
+impl<H: CustomOnionMessageHandler + ?Sized> LengthReadableArgs<&H> for PayloadV2<H::CustomMessage> {
+	/// Reads one custom application message within the declared TLV stream, ignoring payload padding.
+	fn read<R: LengthLimitedRead>(r: &mut R, handler: &H) -> Result<Self, DecodeError> {
+		let tlv_len: u16 = Readable::read(r)?;
+		if tlv_len as u64 > r.remaining_bytes() {
+			return Err(DecodeError::InvalidValue);
+		}
+		let mut tlvs = FixedLengthReader::new(r, tlv_len as u64);
+		let mut message_type = None;
+		let mut message = None;
+		decode_tlv_stream_with_custom_tlv_decode!(&mut tlvs, {}, |typ, reader: &mut _| {
+			// Bound the record length exposed to application parsers, including malformed records
+			// whose declared value extends past the enclosing stream.
+			if LengthLimitedRead::remaining_bytes(reader) > tlv_len as u64 {
+				return Err(DecodeError::InvalidValue);
+			}
+			if typ < 64 {
+				return Ok(false);
+			}
+			// Unknown application fields also count toward the one-payload limit.
+			if message_type.is_some() {
+				return Err(DecodeError::InvalidValue);
+			}
+			message_type = Some(typ);
+			if OffersMessage::is_known_type(typ)
+				|| AsyncPaymentsMessage::is_known_type(typ)
+				|| DNSResolverMessage::is_known_type(typ)
+			{
+				return Err(DecodeError::InvalidValue);
+			}
+			message = handler.read_custom_message(typ, reader)?;
+			// A recognized record must consume exactly its declared value, not a prefix of it.
+			if message.is_some() && LengthLimitedRead::remaining_bytes(reader) != 0 {
+				return Err(DecodeError::InvalidValue);
+			}
+			Ok(message.is_some())
+		});
+		tlvs.eat_remaining()?;
+		Ok(Self { message: message.ok_or(DecodeError::InvalidValue)? })
 	}
 }
 

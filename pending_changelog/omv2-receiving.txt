@@ -1,0 +1,15 @@
+# Features
+ * `OnionMessenger` advertises OMv2 support, validates and peels incoming packets,
+   and forwards messages only to connected OMv2 peers under shared buffer limits.
+   Malformed OMv2 packets are ignored without disconnecting the peer.
+ * Direct OMv2 custom messages are delivered through `CustomOnionMessageHandler`
+   with no authenticated context or responder. Returned responses are ignored;
+   applications can send responses explicitly with `send_onion_message_v2`.
+   Built-in application messages, reply paths, and blinded-path context are not
+   supported by OMv2 receiving.
+
+# API Updates
+ * `OnionMessageHandler::handle_onion_message_v2` handles incoming OMv2 messages.
+   Its default implementation ignores them for handlers without OMv2 support.
+ * `peel_onion_message_v2` returns `PeeledOnionV2`, containing either a packet to
+   forward or a custom message for the final receiver.
