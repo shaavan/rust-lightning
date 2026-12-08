@@ -12,3 +12,7 @@ Expected bytes come from the proposal's independent Python implementation.
 `v2-negative-{0,1,2,3}.hex` contains the four negative examples: a changed
 payload at Carol, backtracking at Bob, a self loop at Bob, and an invalid
 payload length at Bob. They retain the wire type and length prefix.
+
+`v2-max.hex` is vector 3: all eight routing slots, permitted three-hop
+cycles, and a 64520-byte end-to-end payload. Per-hop message hashes in the
+integration test are copied from the same vector's `decrypt.hops` section.
