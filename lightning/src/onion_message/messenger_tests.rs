@@ -335,3 +335,268 @@ fn v1_queue_is_filtered_by_negotiated_support() {
 		Err(SendError::InvalidFirstHop(peer))
 	);
 }
+
+/// Supplies exact reference secrets, failing if construction consumes unexpected randomness.
+struct FixedEntropy(Mutex<VecDeque<[u8; 32]>>);
+impl FixedEntropy {
+	/// The constructor requests the route-blinding secret before the onion session secret.
+	fn new(path: u8, session: u8) -> Self {
+		Self(Mutex::new(vec![[path; 32], [session; 32]].into_iter().collect()))
+	}
+}
+impl EntropySource for FixedEntropy {
+	fn get_secure_random_bytes(&self) -> [u8; 32] {
+		self.0.lock().unwrap().pop_front().expect("unexpected entropy request")
+	}
+}
+
+/// Uses the custom TLV type assigned to the proposal's direct-message vector.
+#[derive(Debug)]
+struct VectorMessage;
+impl OnionMessageContents for VectorMessage {
+	fn tlv_type(&self) -> u64 {
+		65
+	}
+	#[cfg(not(c_bindings))]
+	fn msg_type(&self) -> &'static str {
+		"reference message"
+	}
+	#[cfg(c_bindings)]
+	fn msg_type(&self) -> String {
+		"reference message".to_owned()
+	}
+}
+impl Writeable for VectorMessage {
+	fn write<W: crate::util::ser::Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		w.write_all(b"hello onion messages v2")
+	}
+}
+
+/// Compare all routing slots, payload layers, and authentication bytes with an independent vector.
+#[test]
+fn v2_construction_matches_proposal_vector() {
+	use bitcoin::hex::FromHex;
+	let entropy = FixedEntropy::new(0x63, 3);
+	let packet = create_onion_message_packet_v2(
+		&entropy,
+		&Secp256k1::new(),
+		pubkey(0x41),
+		&[pubkey(0x42), pubkey(0x43), pubkey(0x44)],
+		VectorMessage,
+	)
+	.unwrap();
+	let expected = Vec::<u8>::from_hex(include_str!("test_vectors/v2-direct.hex").trim()).unwrap();
+	// PacketV2 excludes the two-byte wire type and the two-byte packet length.
+	assert_eq!(packet.encode(), expected[4..]);
+	assert!(entropy.0.lock().unwrap().is_empty());
+}
+
+/// Each size class must fit its largest custom message and promote the next byte to the next class.
+#[test]
+fn v2_construction_payload_size_boundaries() {
+	for (index, size) in V2_PAYLOAD_LENGTHS.iter().enumerate() {
+		// Type 4242 occupies three bytes; the value length occupies one or three bytes.
+		let overhead = if index == 0 { 6 } else { 8 };
+		let contents = CustomBytes(vec![42; size - overhead]);
+		let packet = create_onion_message_packet_v2(
+			&FixedEntropy::new(9, 10),
+			&Secp256k1::new(),
+			pubkey(1),
+			&[pubkey(2)],
+			contents,
+		)
+		.unwrap();
+		assert_eq!(packet.e2e_payload.len(), *size);
+		assert_eq!(packet.serialized_length(), 1 + 33 + 33 + 912 + size + 32);
+		let next = create_onion_message_packet_v2(
+			&FixedEntropy::new(9, 10),
+			&Secp256k1::new(),
+			pubkey(1),
+			&[pubkey(2)],
+			CustomBytes(vec![42; size - overhead + 1]),
+		);
+		match V2_PAYLOAD_LENGTHS.get(index + 1) {
+			Some(next_size) => assert_eq!(next.unwrap().e2e_payload.len(), *next_size),
+			None => assert_eq!(next.err(), Some(SendError::TooBigPacket)),
+		}
+	}
+	// Eight hops fill the header exactly, without increasing its size.
+	let hops: Vec<_> = (2..=9).map(pubkey).collect();
+	let packet = create_onion_message_packet_v2(
+		&FixedEntropy::new(9, 10),
+		&Secp256k1::new(),
+		pubkey(1),
+		&hops,
+		CustomBytes(vec![]),
+	)
+	.unwrap();
+	assert_eq!(packet.routing_header.len(), 912);
+}
+
+/// Controls both serialization passes so failures and changing lengths can be checked.
+#[derive(Debug)]
+struct TestContents {
+	typ: u64,
+	lengths: [usize; 2],
+	fail_on_write: Option<usize>,
+	writes: core::cell::Cell<usize>,
+}
+impl TestContents {
+	/// Starts with the same one-byte contents on both serialization passes.
+	fn new(typ: u64) -> Self {
+		Self { typ, lengths: [1, 1], fail_on_write: None, writes: core::cell::Cell::new(0) }
+	}
+}
+impl OnionMessageContents for TestContents {
+	fn tlv_type(&self) -> u64 {
+		self.typ
+	}
+	#[cfg(not(c_bindings))]
+	fn msg_type(&self) -> &'static str {
+		"test contents"
+	}
+	#[cfg(c_bindings)]
+	fn msg_type(&self) -> String {
+		"test contents".to_owned()
+	}
+}
+impl Writeable for TestContents {
+	fn write<W: crate::util::ser::Writer>(&self, w: &mut W) -> Result<(), io::Error> {
+		let write_number = self.writes.get() + 1;
+		self.writes.set(write_number);
+		if self.fail_on_write == Some(write_number) {
+			return Err(io::Error::new(io::ErrorKind::InvalidData, "test failure"));
+		}
+		let len = if write_number == 1 { self.lengths[0] } else { self.lengths[1] };
+		w.write_all(&vec![42; len])
+	}
+}
+
+/// Reject invalid input before drawing secrets or allowing inconsistent serialization into a packet.
+#[test]
+fn v2_construction_rejects_invalid_inputs() {
+	let entropy = FixedEntropy::new(9, 10);
+	let secp = Secp256k1::new();
+	// Built-in application types are reserved even when supplied through custom contents.
+	for typ in [
+		64, 66, 68, 70, // Offers
+		72, 74, 75540, 75542, 75544, 75546, // Async Payments
+		65536, 65538, 65550, // DNS Resolver
+	] {
+		let contents = TestContents::new(typ);
+		assert_eq!(
+			create_onion_message_packet_v2(&entropy, &secp, pubkey(1), &[pubkey(2)], contents)
+				.err(),
+			Some(SendError::InvalidMessage),
+			"built-in TLV type {} must be rejected",
+			typ
+		);
+	}
+	for (contents, expected) in [
+		(TestContents::new(63), SendError::InvalidMessage),
+		(
+			TestContents { lengths: [64520, 64520], ..TestContents::new(4242) },
+			SendError::TooBigPacket,
+		),
+		(TestContents { lengths: [1, 2], ..TestContents::new(4242) }, SendError::InvalidMessage),
+		(TestContents { lengths: [2, 1], ..TestContents::new(4242) }, SendError::InvalidMessage),
+		(
+			TestContents { fail_on_write: Some(1), ..TestContents::new(4242) },
+			SendError::InvalidMessage,
+		),
+		(
+			TestContents { fail_on_write: Some(2), ..TestContents::new(4242) },
+			SendError::InvalidMessage,
+		),
+	] {
+		assert_eq!(
+			create_onion_message_packet_v2(&entropy, &secp, pubkey(1), &[pubkey(2)], contents)
+				.err(),
+			Some(expected)
+		);
+	}
+	for route in
+		[vec![], vec![pubkey(1)], vec![pubkey(2), pubkey(1)], (2..=10).map(pubkey).collect()]
+	{
+		assert_eq!(
+			create_onion_message_packet_v2(&entropy, &secp, pubkey(1), &route, CustomBytes(vec![]))
+				.err(),
+			Some(SendError::InvalidRoute)
+		);
+	}
+	assert_eq!(entropy.0.lock().unwrap().len(), 2);
+	for (path, session) in [(0, 10), (9, 0)] {
+		assert!(matches!(
+			create_onion_message_packet_v2(
+				&FixedEntropy::new(path, session),
+				&secp,
+				pubkey(1),
+				&[pubkey(2)],
+				CustomBytes(vec![])
+			),
+			Err(SendError::Secp256k1(_))
+		));
+	}
+	// Both odd and even custom types remain valid, including neighbors of reserved types.
+	for typ in [65, 4242, 65537, 75541] {
+		let contents = TestContents::new(typ);
+		assert!(
+			create_onion_message_packet_v2(
+				&FixedEntropy::new(9, 10),
+				&secp,
+				pubkey(1),
+				&[pubkey(2)],
+				contents
+			)
+			.is_ok(),
+			"custom TLV type {} must remain valid",
+			typ
+		);
+	}
+}
+
+/// The shared Sphinx extension must preserve V1 output when no additional HMAC input is supplied.
+#[test]
+fn sphinx_hmac_extension_preserves_v1_and_visits_hops_backwards() {
+	let keys = || {
+		onion_utils::construct_onion_message_v2_keys(
+			&Secp256k1::new(),
+			&[pubkey(2), pubkey(3)],
+			&SecretKey::from_slice(&[9; 32]).unwrap(),
+		)
+		.into_iter()
+		.map(|(keys, _)| keys)
+		.collect()
+	};
+	let payloads = vec![CustomBytes(vec![1; 16]), CustomBytes(vec![2; 16])];
+	let old: PacketV1 =
+		onion_utils::construct_onion_message_packet(payloads.clone(), keys(), [42; 32], 1300)
+			.unwrap();
+	let mut visited = Vec::new();
+	let unchanged: PacketV1 = onion_utils::construct_onion_message_packet_with_hmac_data(
+		payloads.clone(),
+		keys(),
+		[42; 32],
+		1300,
+		|hop, _| visited.push(hop),
+	)
+	.unwrap();
+	assert_eq!(old, unchanged);
+	assert_eq!(visited, vec![1, 0]);
+	let changed: PacketV1 = onion_utils::construct_onion_message_packet_with_hmac_data(
+		payloads.clone(),
+		keys(),
+		[42; 32],
+		1300,
+		|_, hmac| hmac.input(&[42]),
+	)
+	.unwrap();
+	assert_ne!(old.hmac, changed.hmac);
+	assert!(onion_utils::construct_onion_message_packet::<_, PacketV1>(
+		payloads,
+		vec![],
+		[42; 32],
+		1300
+	)
+	.is_err());
+}
