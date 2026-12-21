@@ -563,8 +563,8 @@ impl PeerChannelEncryptor {
 
 	/// Encrypts the given message, returning the encrypted version.
 	///
-	/// Returns `Err(())` if the length of `message`, once encoded, is greater than 65535 or if the
-	/// Noise handshake has not finished.
+	/// Returns `Err(())` if serialization fails, the encoded message is greater than 65535 bytes,
+	/// or the Noise handshake has not finished.
 	pub(crate) fn encrypt_message<T: wire::Type>(
 		&mut self, message: wire::Message<T>,
 	) -> Result<Vec<u8>, ()> {
@@ -573,8 +573,11 @@ impl PeerChannelEncryptor {
 		let mut res = VecWriter(Vec::with_capacity(MSG_BUF_ALLOC_SIZE));
 		res.0.resize(16 + 2, 0);
 
-		message.type_id().write(&mut res).expect("In-memory messages must never fail to serialize");
-		message.write(&mut res).expect("In-memory messages must never fail to serialize");
+		// Serialize the whole message before encrypting it. Encryption advances a counter
+		// that both peers must keep in sync. If serialization fails, leave that counter
+		// unchanged so the peer can still decrypt the next message we send.
+		message.type_id().write(&mut res).map_err(|_| ())?;
+		message.write(&mut res).map_err(|_| ())?;
 
 		self.encrypt_message_with_header_0s(&mut res.0)?;
 		Ok(res.0)

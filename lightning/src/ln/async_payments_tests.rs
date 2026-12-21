@@ -50,7 +50,7 @@ use crate::offers::static_invoice::{
 };
 use crate::onion_message::async_payments::{AsyncPaymentsMessage, AsyncPaymentsMessageHandler};
 use crate::onion_message::messenger::{
-	Destination, MessageRouter, MessageSendInstructions, PeeledOnion,
+	Destination, MessageRouter, MessageSendInstructions, PeeledOnionV1,
 };
 use crate::onion_message::offers::OffersMessage;
 use crate::onion_message::packet::ParsedOnionMessageContents;
@@ -62,6 +62,7 @@ use crate::types::features::Bolt12InvoiceFeatures;
 use crate::types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use crate::util::config::{HTLCInterceptionFlags, UserConfig};
 use crate::util::ser::{Readable, Writeable};
+use crate::util::test_utils::expect_onion_message_v1;
 use bitcoin::constants::ChainHash;
 use bitcoin::network::Network;
 use bitcoin::secp256k1;
@@ -76,8 +77,8 @@ struct StaticInvoiceServerFlowResult {
 	invoice_request_path: BlindedMessagePath,
 
 	// Returning messages that were sent along the way allows us to test handling duplicate messages.
-	offer_paths_request: msgs::OnionMessage,
-	static_invoice_persisted_message: msgs::OnionMessage,
+	offer_paths_request: msgs::OnionMessageV1,
+	static_invoice_persisted_message: msgs::OnionMessageV1,
 }
 
 // Go through the flow of interactively building a `StaticInvoice`, returning the
@@ -87,23 +88,26 @@ struct StaticInvoiceServerFlowResult {
 // Returns (offer_paths_req, serve_static_invoice)
 fn invoice_flow_up_to_send_serve_static_invoice(
 	server: &Node, recipient: &Node,
-) -> (msgs::OnionMessage, msgs::OnionMessage) {
+) -> (msgs::OnionMessageV1, msgs::OnionMessageV1) {
 	// First provide an OfferPathsRequest from the recipient to the server.
 	recipient.node.timer_tick_occurred();
 	let offer_paths_req = loop {
 		let msg = recipient
 			.onion_messenger
 			.next_onion_message_for_peer(server.node.get_our_node_id())
+			.map(expect_onion_message_v1)
 			.unwrap();
 		// Ignore any messages that are updating the static invoice stored with the server here
 		if matches!(
-			server.onion_messenger.peel_onion_message(&msg).unwrap(),
-			PeeledOnion::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _)
+			server.onion_messenger.peel_onion_message_v1(&msg).unwrap(),
+			PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _)
 		) {
 			break msg;
 		}
 	};
-	server.onion_messenger.handle_onion_message(recipient.node.get_our_node_id(), &offer_paths_req);
+	server
+		.onion_messenger
+		.handle_onion_message_v1(recipient.node.get_our_node_id(), &offer_paths_req);
 
 	// Check that the right number of requests were queued and that they were only queued for the
 	// server node.
@@ -118,8 +122,9 @@ fn invoice_flow_up_to_send_serve_static_invoice(
 	let offer_paths = server
 		.onion_messenger
 		.next_onion_message_for_peer(recipient.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
-	recipient.onion_messenger.handle_onion_message(server.node.get_our_node_id(), &offer_paths);
+	recipient.onion_messenger.handle_onion_message_v1(server.node.get_our_node_id(), &offer_paths);
 
 	// Only one OfferPaths response should be queued.
 	let mut pending_oms = server.onion_messenger.release_pending_msgs();
@@ -132,6 +137,7 @@ fn invoice_flow_up_to_send_serve_static_invoice(
 	let serve_static_invoice_om = recipient
 		.onion_messenger
 		.next_onion_message_for_peer(server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	(offer_paths_req, serve_static_invoice_om)
 }
@@ -149,7 +155,7 @@ fn pass_static_invoice_server_messages(
 		invoice_flow_up_to_send_serve_static_invoice(server, recipient);
 	server
 		.onion_messenger
-		.handle_onion_message(recipient.node.get_our_node_id(), &serve_static_invoice_om);
+		.handle_onion_message_v1(recipient.node.get_our_node_id(), &serve_static_invoice_om);
 
 	// Upon handling the ServeStaticInvoice message, the server's node surfaces an event indicating
 	// that the static invoice should be persisted.
@@ -176,10 +182,11 @@ fn pass_static_invoice_server_messages(
 	let invoice_persisted_om = server
 		.onion_messenger
 		.next_onion_message_for_peer(recipient.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	recipient
 		.onion_messenger
-		.handle_onion_message(server.node.get_our_node_id(), &invoice_persisted_om);
+		.handle_onion_message_v1(server.node.get_our_node_id(), &invoice_persisted_om);
 
 	// Remove the peer restriction added above.
 	server.message_router.peers_override.lock().unwrap().clear();
@@ -203,15 +210,18 @@ fn pass_static_invoice_server_messages(
 fn pass_async_payments_oms(
 	static_invoice: StaticInvoice, sender: &Node, always_online_recipient_counterparty: &Node,
 	recipient: &Node, recipient_id: Vec<u8>, invoice_request_path: BlindedMessagePath,
-) -> (msgs::OnionMessage, msgs::OnionMessage) {
+) -> (msgs::OnionMessageV1, msgs::OnionMessageV1) {
 	let sender_node_id = sender.node.get_our_node_id();
 	let always_online_node_id = always_online_recipient_counterparty.node.get_our_node_id();
 
-	let invreq_om =
-		sender.onion_messenger.next_onion_message_for_peer(always_online_node_id).unwrap();
+	let invreq_om = sender
+		.onion_messenger
+		.next_onion_message_for_peer(always_online_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
 	always_online_recipient_counterparty
 		.onion_messenger
-		.handle_onion_message(sender_node_id, &invreq_om);
+		.handle_onion_message_v1(sender_node_id, &invreq_om);
 
 	let mut events = always_online_recipient_counterparty.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
@@ -241,31 +251,40 @@ fn pass_async_payments_oms(
 	let _invreq_om = always_online_recipient_counterparty
 		.onion_messenger
 		.next_onion_message_for_peer(recipient.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	let static_invoice_om = always_online_recipient_counterparty
 		.onion_messenger
 		.next_onion_message_for_peer(sender_node_id)
+		.map(expect_onion_message_v1)
 		.unwrap();
-	sender.onion_messenger.handle_onion_message(always_online_node_id, &static_invoice_om);
+	sender.onion_messenger.handle_onion_message_v1(always_online_node_id, &static_invoice_om);
 	// Check that the node will not lock in HTLCs yet.
 	sender.node.process_pending_htlc_forwards();
 	assert!(sender.node.get_and_clear_pending_msg_events().is_empty());
 
-	let held_htlc_available_om_0_1 =
-		sender.onion_messenger.next_onion_message_for_peer(always_online_node_id).unwrap();
+	let held_htlc_available_om_0_1 = sender
+		.onion_messenger
+		.next_onion_message_for_peer(always_online_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
 	always_online_recipient_counterparty
 		.onion_messenger
-		.handle_onion_message(sender_node_id, &held_htlc_available_om_0_1);
+		.handle_onion_message_v1(sender_node_id, &held_htlc_available_om_0_1);
 	let held_htlc_available_om_1_2 = always_online_recipient_counterparty
 		.onion_messenger
 		.next_onion_message_for_peer(recipient.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	recipient
 		.onion_messenger
-		.handle_onion_message(always_online_node_id, &held_htlc_available_om_1_2);
+		.handle_onion_message_v1(always_online_node_id, &held_htlc_available_om_1_2);
 
-	let release_held_htlc =
-		recipient.onion_messenger.next_onion_message_for_peer(sender_node_id).unwrap();
+	let release_held_htlc = recipient
+		.onion_messenger
+		.next_onion_message_for_peer(sender_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
 	(held_htlc_available_om_1_2, release_held_htlc)
 }
 
@@ -367,7 +386,7 @@ fn expect_offer_paths_requests(recipient: &Node, next_hop_nodes: &[&Node]) {
 		|peeled_onion| {
 			matches!(
 				peeled_onion,
-				PeeledOnion::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _)
+				PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _)
 			)
 		},
 		|_| false,
@@ -377,12 +396,12 @@ fn expect_offer_paths_requests(recipient: &Node, next_hop_nodes: &[&Node]) {
 
 fn extract_invoice_request_om<'a>(
 	payer: &'a Node, next_hop_nodes: &[&'a Node],
-) -> (PublicKey, msgs::OnionMessage) {
+) -> (PublicKey, msgs::OnionMessageV1) {
 	extract_expected_om(
 		payer,
 		next_hop_nodes,
 		|peeled_onion| {
-			matches!(peeled_onion, &PeeledOnion::Offers(OffersMessage::InvoiceRequest(_), _, _))
+			matches!(peeled_onion, &PeeledOnionV1::Offers(OffersMessage::InvoiceRequest(_), _, _))
 		},
 		|_| false,
 	)
@@ -392,10 +411,10 @@ fn extract_invoice_request_om<'a>(
 
 fn extract_static_invoice_om<'a>(
 	invoice_server: &'a Node, next_hop_nodes: &[&'a Node],
-) -> (PublicKey, msgs::OnionMessage, StaticInvoice) {
+) -> (PublicKey, msgs::OnionMessageV1, StaticInvoice) {
 	let mut static_invoice = None;
 	let mut expected_msg_type = |peeled_onion: &_| {
-		if let PeeledOnion::Offers(OffersMessage::StaticInvoice(inv), _, _) = peeled_onion {
+		if let PeeledOnionV1::Offers(OffersMessage::StaticInvoice(inv), _, _) = peeled_onion {
 			static_invoice = Some(inv.clone());
 			true
 		} else {
@@ -403,7 +422,7 @@ fn extract_static_invoice_om<'a>(
 		}
 	};
 	let expected_msg_type_to_ignore = |peeled_onion: &_| {
-		matches!(peeled_onion, &PeeledOnion::Offers(OffersMessage::InvoiceRequest(_), _, _))
+		matches!(peeled_onion, &PeeledOnionV1::Offers(OffersMessage::InvoiceRequest(_), _, _))
 	};
 	let (peer_id, om) = extract_expected_om(
 		invoice_server,
@@ -418,14 +437,14 @@ fn extract_static_invoice_om<'a>(
 
 fn extract_held_htlc_available_oms<'a>(
 	payer: &'a Node, next_hop_nodes: &[&'a Node],
-) -> Vec<(PublicKey, msgs::OnionMessage)> {
+) -> Vec<(PublicKey, msgs::OnionMessageV1)> {
 	extract_expected_om(
 		payer,
 		next_hop_nodes,
 		|peeled_onion| {
 			matches!(
 				peeled_onion,
-				&PeeledOnion::AsyncPayments(AsyncPaymentsMessage::HeldHtlcAvailable(_), _, _)
+				&PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::HeldHtlcAvailable(_), _, _)
 			)
 		},
 		|_| false,
@@ -434,14 +453,14 @@ fn extract_held_htlc_available_oms<'a>(
 
 fn extract_release_htlc_oms<'a>(
 	recipient: &'a Node, next_hop_nodes: &[&'a Node],
-) -> Vec<(PublicKey, msgs::OnionMessage)> {
+) -> Vec<(PublicKey, msgs::OnionMessageV1)> {
 	extract_expected_om(
 		recipient,
 		next_hop_nodes,
 		|peeled_onion| {
 			matches!(
 				peeled_onion,
-				&PeeledOnion::AsyncPayments(AsyncPaymentsMessage::ReleaseHeldHtlc(_), _, _)
+				&PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::ReleaseHeldHtlc(_), _, _)
 			)
 		},
 		|_| false,
@@ -451,10 +470,10 @@ fn extract_release_htlc_oms<'a>(
 fn extract_expected_om<F1, F2>(
 	msg_sender: &Node, next_hop_nodes: &[&Node], mut expected_msg_type: F1,
 	expected_msg_type_to_ignore: F2,
-) -> Vec<(PublicKey, msgs::OnionMessage)>
+) -> Vec<(PublicKey, msgs::OnionMessageV1)>
 where
-	F1: FnMut(&PeeledOnion<Infallible>) -> bool,
-	F2: Fn(&PeeledOnion<Infallible>) -> bool,
+	F1: FnMut(&PeeledOnionV1<Infallible>) -> bool,
+	F2: Fn(&PeeledOnionV1<Infallible>) -> bool,
 {
 	let per_msg_recipient_msgs = msg_sender.onion_messenger.release_pending_msgs();
 	let mut pk_to_msg = Vec::new();
@@ -466,9 +485,9 @@ where
 	let mut msgs = Vec::new();
 	while let Some((pk, msg)) = pk_to_msg.pop() {
 		let node = next_hop_nodes.iter().find(|node| node.node.get_our_node_id() == pk).unwrap();
-		let peeled_msg = node.onion_messenger.peel_onion_message(&msg).unwrap();
+		let peeled_msg = node.onion_messenger.peel_onion_message_v1(&msg).unwrap();
 		match peeled_msg {
-			PeeledOnion::Forward(next_hop, msg) => {
+			PeeledOnionV1::Forward(next_hop, msg) => {
 				let next_pk = match next_hop {
 					NextMessageHop::NodeId(pk) => pk,
 					NextMessageHop::ShortChannelId(scid) => {
@@ -536,7 +555,7 @@ fn unify_blockheight_across_nodes(nodes: &[Node]) {
 // sending the static invoice OM to the sender.
 fn build_async_offer_and_init_payment(
 	amt_msat: u64, nodes: &[Node],
-) -> (StaticInvoice, PublicKey, msgs::OnionMessage) {
+) -> (StaticInvoice, PublicKey, msgs::OnionMessageV1) {
 	let sender = &nodes[0];
 	let sender_lsp = &nodes[1];
 	let invoice_server = &nodes[nodes.len() - 2];
@@ -558,7 +577,7 @@ fn build_async_offer_and_init_payment(
 
 	// Forward invreq to server, pass static invoice back
 	let (peer_id, invreq_om) = extract_invoice_request_om(sender, &[sender_lsp, invoice_server]);
-	invoice_server.onion_messenger.handle_onion_message(peer_id, &invreq_om);
+	invoice_server.onion_messenger.handle_onion_message_v1(peer_id, &invreq_om);
 
 	let mut events = invoice_server.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
@@ -582,10 +601,10 @@ fn build_async_offer_and_init_payment(
 }
 
 fn lock_in_htlc_for_static_invoice(
-	static_invoice_om: &msgs::OnionMessage, om_peer: PublicKey, sender: &Node, sender_lsp: &Node,
+	static_invoice_om: &msgs::OnionMessageV1, om_peer: PublicKey, sender: &Node, sender_lsp: &Node,
 ) -> PaymentHash {
 	// The sender should lock in the held HTLC with their LSP right after receiving the static invoice.
-	sender.onion_messenger.handle_onion_message(om_peer, &static_invoice_om);
+	sender.onion_messenger.handle_onion_message_v1(om_peer, &static_invoice_om);
 	check_added_monitors(sender, 1);
 	let commitment_update = get_htlc_update_msgs(&sender, &sender_lsp.node.get_our_node_id());
 	let update_add = commitment_update.update_add_htlcs[0].clone();
@@ -722,11 +741,12 @@ fn static_invoice_unknown_required_features() {
 	let invreq_om = nodes[0]
 		.onion_messenger
 		.next_onion_message_for_peer(nodes[1].node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	let invreq_reply_path = offers_tests::extract_invoice_request(&nodes[1], &invreq_om).1;
 	nodes[1]
 		.onion_messenger
-		.send_onion_message(
+		.send_onion_message_v1(
 			ParsedOnionMessageContents::<Infallible>::Offers(OffersMessage::StaticInvoice(
 				static_invoice_unknown_req_features,
 			)),
@@ -741,10 +761,11 @@ fn static_invoice_unknown_required_features() {
 	let static_invoice_om = nodes[1]
 		.onion_messenger
 		.next_onion_message_for_peer(nodes[0].node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	nodes[0]
 		.onion_messenger
-		.handle_onion_message(nodes[1].node.get_our_node_id(), &static_invoice_om);
+		.handle_onion_message_v1(nodes[1].node.get_our_node_id(), &static_invoice_om);
 	let events = nodes[0].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	match events[0] {
@@ -792,8 +813,9 @@ fn ignore_unexpected_static_invoice() {
 	let invreq_om = nodes[0]
 		.onion_messenger
 		.next_onion_message_for_peer(nodes[1].node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
-	nodes[1].onion_messenger.handle_onion_message(nodes[0].node.get_our_node_id(), &invreq_om);
+	nodes[1].onion_messenger.handle_onion_message_v1(nodes[0].node.get_our_node_id(), &invreq_om);
 
 	let mut events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
@@ -823,10 +845,11 @@ fn ignore_unexpected_static_invoice() {
 	let unexpected_static_invoice_om = nodes[1]
 		.onion_messenger
 		.next_onion_message_for_peer(nodes[0].node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	nodes[0]
 		.onion_messenger
-		.handle_onion_message(nodes[1].node.get_our_node_id(), &unexpected_static_invoice_om);
+		.handle_onion_message_v1(nodes[1].node.get_our_node_id(), &unexpected_static_invoice_om);
 	let async_pmts_msgs = AsyncPaymentsMessageHandler::release_pending_messages(nodes[0].node);
 	assert!(async_pmts_msgs.is_empty());
 	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
@@ -845,10 +868,11 @@ fn ignore_unexpected_static_invoice() {
 	let static_invoice_om = nodes[1]
 		.onion_messenger
 		.next_onion_message_for_peer(nodes[0].node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	nodes[0]
 		.onion_messenger
-		.handle_onion_message(nodes[1].node.get_our_node_id(), &static_invoice_om);
+		.handle_onion_message_v1(nodes[1].node.get_our_node_id(), &static_invoice_om);
 	let async_pmts_msgs = AsyncPaymentsMessageHandler::release_pending_messages(nodes[0].node);
 	assert!(!async_pmts_msgs.is_empty());
 	assert!(async_pmts_msgs
@@ -868,10 +892,11 @@ fn ignore_unexpected_static_invoice() {
 	let dup_static_invoice_om = nodes[1]
 		.onion_messenger
 		.next_onion_message_for_peer(nodes[0].node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	nodes[0]
 		.onion_messenger
-		.handle_onion_message(nodes[1].node.get_our_node_id(), &dup_static_invoice_om);
+		.handle_onion_message_v1(nodes[1].node.get_our_node_id(), &dup_static_invoice_om);
 	let async_pmts_msgs = AsyncPaymentsMessageHandler::release_pending_messages(nodes[0].node);
 	assert!(async_pmts_msgs.is_empty());
 }
@@ -923,9 +948,12 @@ fn ignore_duplicate_invoice() {
 	let always_online_node_id = always_online_node.node.get_our_node_id();
 	let async_recipient_id = async_recipient.node.get_our_node_id();
 
-	let invreq_om =
-		sender.onion_messenger.next_onion_message_for_peer(always_online_node_id).unwrap();
-	always_online_node.onion_messenger.handle_onion_message(sender_node_id, &invreq_om);
+	let invreq_om = sender
+		.onion_messenger
+		.next_onion_message_for_peer(always_online_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
+	always_online_node.onion_messenger.handle_onion_message_v1(sender_node_id, &invreq_om);
 
 	let mut events = always_online_node.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
@@ -955,38 +983,56 @@ fn ignore_duplicate_invoice() {
 	// After calling `respond_to_static_invoice_request` the next two messages should be the
 	// invoice request to the intended for the async recipient and the static invoice to the
 	// payer.
-	let invreq_om =
-		always_online_node.onion_messenger.next_onion_message_for_peer(async_recipient_id).unwrap();
-	let peeled_msg = async_recipient.onion_messenger.peel_onion_message(&invreq_om).unwrap();
-	assert!(matches!(peeled_msg, PeeledOnion::Offers(OffersMessage::InvoiceRequest(_), _, _)));
+	let invreq_om = always_online_node
+		.onion_messenger
+		.next_onion_message_for_peer(async_recipient_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
+	let peeled_msg = async_recipient.onion_messenger.peel_onion_message_v1(&invreq_om).unwrap();
+	assert!(matches!(peeled_msg, PeeledOnionV1::Offers(OffersMessage::InvoiceRequest(_), _, _)));
 
-	let static_invoice_om =
-		always_online_node.onion_messenger.next_onion_message_for_peer(sender_node_id).unwrap();
-	let peeled_msg = sender.onion_messenger.peel_onion_message(&static_invoice_om).unwrap();
-	assert!(matches!(peeled_msg, PeeledOnion::Offers(OffersMessage::StaticInvoice(_), _, _)));
+	let static_invoice_om = always_online_node
+		.onion_messenger
+		.next_onion_message_for_peer(sender_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
+	let peeled_msg = sender.onion_messenger.peel_onion_message_v1(&static_invoice_om).unwrap();
+	assert!(matches!(peeled_msg, PeeledOnionV1::Offers(OffersMessage::StaticInvoice(_), _, _)));
 
 	// Handling the `invoice_request` from the async recipient we should get back an invoice.
-	async_recipient.onion_messenger.handle_onion_message(always_online_node_id, &invreq_om);
-	let invoice_om =
-		async_recipient.onion_messenger.next_onion_message_for_peer(sender_node_id).unwrap();
+	async_recipient.onion_messenger.handle_onion_message_v1(always_online_node_id, &invreq_om);
+	let invoice_om = async_recipient
+		.onion_messenger
+		.next_onion_message_for_peer(sender_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
 
 	// First pay the static invoice.
-	sender.onion_messenger.handle_onion_message(always_online_node_id, &static_invoice_om);
+	sender.onion_messenger.handle_onion_message_v1(always_online_node_id, &static_invoice_om);
 
-	let held_htlc_available_om_0_1 =
-		sender.onion_messenger.next_onion_message_for_peer(always_online_node_id).unwrap();
+	let held_htlc_available_om_0_1 = sender
+		.onion_messenger
+		.next_onion_message_for_peer(always_online_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
 	always_online_node
 		.onion_messenger
-		.handle_onion_message(sender_node_id, &held_htlc_available_om_0_1);
-	let held_htlc_available_om_1_2 =
-		always_online_node.onion_messenger.next_onion_message_for_peer(async_recipient_id).unwrap();
+		.handle_onion_message_v1(sender_node_id, &held_htlc_available_om_0_1);
+	let held_htlc_available_om_1_2 = always_online_node
+		.onion_messenger
+		.next_onion_message_for_peer(async_recipient_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
 	async_recipient
 		.onion_messenger
-		.handle_onion_message(always_online_node_id, &held_htlc_available_om_1_2);
+		.handle_onion_message_v1(always_online_node_id, &held_htlc_available_om_1_2);
 
-	let release_held_htlc_om =
-		async_recipient.onion_messenger.next_onion_message_for_peer(sender_node_id).unwrap();
-	sender.onion_messenger.handle_onion_message(async_recipient_id, &release_held_htlc_om);
+	let release_held_htlc_om = async_recipient
+		.onion_messenger
+		.next_onion_message_for_peer(sender_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
+	sender.onion_messenger.handle_onion_message_v1(async_recipient_id, &release_held_htlc_om);
 
 	let mut events = sender.node.get_and_clear_pending_msg_events();
 	assert_eq!(events.len(), 1);
@@ -1004,8 +1050,8 @@ fn ignore_duplicate_invoice() {
 	assert_eq!(res, Some(PaidBolt12Invoice::StaticInvoice(static_invoice.clone())));
 
 	// After paying the static invoice, check that regular invoice received from async recipient is ignored.
-	match sender.onion_messenger.peel_onion_message(&invoice_om) {
-		Ok(PeeledOnion::Offers(OffersMessage::Invoice(invoice), context, _)) => {
+	match sender.onion_messenger.peel_onion_message_v1(&invoice_om) {
+		Ok(PeeledOnionV1::Offers(OffersMessage::Invoice(invoice), context, _)) => {
 			assert!(matches!(
 				sender.node.send_payment_for_bolt12_invoice(&invoice, context.as_ref()),
 				Err(Bolt12PaymentError::DuplicateInvoice)
@@ -1018,9 +1064,12 @@ fn ignore_duplicate_invoice() {
 	let payment_id = PaymentId([2; 32]);
 	sender.node.pay_for_offer(&offer, Some(amt_msat), payment_id, Default::default()).unwrap();
 
-	let invreq_om =
-		sender.onion_messenger.next_onion_message_for_peer(always_online_node_id).unwrap();
-	always_online_node.onion_messenger.handle_onion_message(sender_node_id, &invreq_om);
+	let invreq_om = sender
+		.onion_messenger
+		.next_onion_message_for_peer(always_online_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
+	always_online_node.onion_messenger.handle_onion_message_v1(sender_node_id, &invreq_om);
 
 	let mut events = always_online_node.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
@@ -1047,26 +1096,35 @@ fn ignore_duplicate_invoice() {
 		)
 		.unwrap();
 
-	let invreq_om =
-		always_online_node.onion_messenger.next_onion_message_for_peer(async_recipient_id).unwrap();
-	let peeled_msg = async_recipient.onion_messenger.peel_onion_message(&invreq_om).unwrap();
-	assert!(matches!(peeled_msg, PeeledOnion::Offers(OffersMessage::InvoiceRequest(_), _, _)));
+	let invreq_om = always_online_node
+		.onion_messenger
+		.next_onion_message_for_peer(async_recipient_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
+	let peeled_msg = async_recipient.onion_messenger.peel_onion_message_v1(&invreq_om).unwrap();
+	assert!(matches!(peeled_msg, PeeledOnionV1::Offers(OffersMessage::InvoiceRequest(_), _, _)));
 
-	let static_invoice_om =
-		always_online_node.onion_messenger.next_onion_message_for_peer(sender_node_id).unwrap();
-	let peeled_msg = sender.onion_messenger.peel_onion_message(&static_invoice_om).unwrap();
-	assert!(matches!(peeled_msg, PeeledOnion::Offers(OffersMessage::StaticInvoice(_), _, _)));
+	let static_invoice_om = always_online_node
+		.onion_messenger
+		.next_onion_message_for_peer(sender_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
+	let peeled_msg = sender.onion_messenger.peel_onion_message_v1(&static_invoice_om).unwrap();
+	assert!(matches!(peeled_msg, PeeledOnionV1::Offers(OffersMessage::StaticInvoice(_), _, _)));
 
-	async_recipient.onion_messenger.handle_onion_message(always_online_node_id, &invreq_om);
-	let invoice_om =
-		async_recipient.onion_messenger.next_onion_message_for_peer(sender_node_id).unwrap();
+	async_recipient.onion_messenger.handle_onion_message_v1(always_online_node_id, &invreq_om);
+	let invoice_om = async_recipient
+		.onion_messenger
+		.next_onion_message_for_peer(sender_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
 
-	let invoice = match sender.onion_messenger.peel_onion_message(&invoice_om) {
-		Ok(PeeledOnion::Offers(OffersMessage::Invoice(invoice), _, _)) => invoice,
+	let invoice = match sender.onion_messenger.peel_onion_message_v1(&invoice_om) {
+		Ok(PeeledOnionV1::Offers(OffersMessage::Invoice(invoice), _, _)) => invoice,
 		_ => panic!(),
 	};
 
-	sender.onion_messenger.handle_onion_message(async_recipient_id, &invoice_om);
+	sender.onion_messenger.handle_onion_message_v1(async_recipient_id, &invoice_om);
 
 	let mut events = sender.node.get_and_clear_pending_msg_events();
 	assert_eq!(events.len(), 1);
@@ -1088,7 +1146,7 @@ fn ignore_duplicate_invoice() {
 	let res = claim_payment(sender, route[0], payment_preimage);
 	assert_eq!(res, Some(PaidBolt12Invoice::Bolt12Invoice(invoice)));
 
-	sender.onion_messenger.handle_onion_message(always_online_node_id, &static_invoice_om);
+	sender.onion_messenger.handle_onion_message_v1(always_online_node_id, &static_invoice_om);
 	let async_pmts_msgs = AsyncPaymentsMessageHandler::release_pending_messages(sender.node);
 	assert!(async_pmts_msgs.is_empty());
 	assert!(nodes[0].node.get_and_clear_pending_events().is_empty());
@@ -1135,7 +1193,7 @@ fn async_receive_flow_success() {
 	.1;
 	nodes[0]
 		.onion_messenger
-		.handle_onion_message(nodes[2].node.get_our_node_id(), &release_held_htlc_om);
+		.handle_onion_message_v1(nodes[2].node.get_our_node_id(), &release_held_htlc_om);
 
 	// Check that we've queued the HTLCs of the async keysend payment.
 	let mut events = nodes[0].node.get_and_clear_pending_msg_events();
@@ -1147,7 +1205,7 @@ fn async_receive_flow_success() {
 	// Receiving a duplicate release_htlc message doesn't result in duplicate payment.
 	nodes[0]
 		.onion_messenger
-		.handle_onion_message(nodes[2].node.get_our_node_id(), &release_held_htlc_om);
+		.handle_onion_message_v1(nodes[2].node.get_our_node_id(), &release_held_htlc_om);
 	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
 
 	let route: &[&[&Node]] = &[&[&nodes[1], &nodes[2]]];
@@ -1210,7 +1268,7 @@ fn async_payment_delivers_payment_metadata() {
 	.1;
 	nodes[0]
 		.onion_messenger
-		.handle_onion_message(nodes[2].node.get_our_node_id(), &release_held_htlc_om);
+		.handle_onion_message_v1(nodes[2].node.get_our_node_id(), &release_held_htlc_om);
 
 	let mut events = nodes[0].node.get_and_clear_pending_msg_events();
 	assert_eq!(events.len(), 1);
@@ -1271,8 +1329,9 @@ fn expired_static_invoice_fail() {
 	let invreq_om = nodes[0]
 		.onion_messenger
 		.next_onion_message_for_peer(nodes[1].node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
-	nodes[1].onion_messenger.handle_onion_message(nodes[0].node.get_our_node_id(), &invreq_om);
+	nodes[1].onion_messenger.handle_onion_message_v1(nodes[0].node.get_our_node_id(), &invreq_om);
 
 	let mut events = nodes[1].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
@@ -1295,6 +1354,7 @@ fn expired_static_invoice_fail() {
 	let static_invoice_om = nodes[1]
 		.onion_messenger
 		.next_onion_message_for_peer(nodes[0].node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 
 	// Wait until the static invoice expires before providing it to the sender.
@@ -1306,7 +1366,7 @@ fn expired_static_invoice_fail() {
 	connect_block(&nodes[0], &block);
 	nodes[0]
 		.onion_messenger
-		.handle_onion_message(nodes[1].node.get_our_node_id(), &static_invoice_om);
+		.handle_onion_message_v1(nodes[1].node.get_our_node_id(), &static_invoice_om);
 
 	let events = nodes[0].node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
@@ -1351,9 +1411,12 @@ fn timeout_unreleased_payment() {
 	let payment_id = PaymentId([1; 32]);
 	sender.node.pay_for_offer(&offer, Some(amt_msat), payment_id, Default::default()).unwrap();
 
-	let invreq_om =
-		sender.onion_messenger.next_onion_message_for_peer(server.node.get_our_node_id()).unwrap();
-	server.onion_messenger.handle_onion_message(sender.node.get_our_node_id(), &invreq_om);
+	let invreq_om = sender
+		.onion_messenger
+		.next_onion_message_for_peer(server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
+		.unwrap();
+	server.onion_messenger.handle_onion_message_v1(sender.node.get_our_node_id(), &invreq_om);
 
 	let mut events = server.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
@@ -1373,11 +1436,16 @@ fn timeout_unreleased_payment() {
 			invoice_flow_res.invoice_request_path,
 		)
 		.unwrap();
-	let static_invoice_om =
-		server.onion_messenger.next_onion_message_for_peer(sender.node.get_our_node_id()).unwrap();
+	let static_invoice_om = server
+		.onion_messenger
+		.next_onion_message_for_peer(sender.node.get_our_node_id())
+		.map(expect_onion_message_v1)
+		.unwrap();
 
 	// We handle the static invoice to held the pending HTLC
-	sender.onion_messenger.handle_onion_message(server.node.get_our_node_id(), &static_invoice_om);
+	sender
+		.onion_messenger
+		.handle_onion_message_v1(server.node.get_our_node_id(), &static_invoice_om);
 
 	// We advance enough time to expire the payment.
 	// We add 2 hours as is the margin added to remove stale payments in non-std implementation.
@@ -1459,7 +1527,7 @@ fn async_receive_mpp() {
 	.1;
 	nodes[0]
 		.onion_messenger
-		.handle_onion_message(nodes[3].node.get_our_node_id(), &release_held_htlc_om_3_0);
+		.handle_onion_message_v1(nodes[3].node.get_our_node_id(), &release_held_htlc_om_3_0);
 	check_added_monitors(&nodes[0], 2);
 
 	let expected_route: &[&[&Node]] = &[&[&nodes[1], &nodes[3]], &[&nodes[2], &nodes[3]]];
@@ -1541,7 +1609,7 @@ fn static_invoice_default_fee_limit() {
 	.1;
 	nodes[0]
 		.onion_messenger
-		.handle_onion_message(nodes[2].node.get_our_node_id(), &release_held_htlc_om);
+		.handle_onion_message_v1(nodes[2].node.get_our_node_id(), &release_held_htlc_om);
 
 	// No route satisfies the fee limit, so no HTLC is sent and the payment fails.
 	assert!(nodes[0].node.get_and_clear_pending_msg_events().is_empty());
@@ -1646,7 +1714,7 @@ fn amount_doesnt_match_invreq() {
 
 	nodes[0]
 		.onion_messenger
-		.handle_onion_message(nodes[3].node.get_our_node_id(), &release_held_htlc_om_3_0);
+		.handle_onion_message_v1(nodes[3].node.get_our_node_id(), &release_held_htlc_om_3_0);
 	check_added_monitors(&nodes[0], 1);
 
 	// Check that we've queued the HTLCs of the async keysend payment.
@@ -1869,7 +1937,7 @@ fn invalid_async_receive_with_retry<F1, F2>(
 	.1;
 	nodes[0]
 		.onion_messenger
-		.handle_onion_message(nodes[2].node.get_our_node_id(), &release_held_htlc_om_2_0);
+		.handle_onion_message_v1(nodes[2].node.get_our_node_id(), &release_held_htlc_om_2_0);
 	check_added_monitors(&nodes[0], 1);
 
 	// Check that we've queued the HTLCs of the async keysend payment.
@@ -1979,11 +2047,12 @@ fn expired_static_invoice_message_path() {
 	connect_block(&nodes[2], &block);
 	nodes[2]
 		.onion_messenger
-		.handle_onion_message(nodes[1].node.get_our_node_id(), &held_htlc_available_om);
+		.handle_onion_message_v1(nodes[1].node.get_our_node_id(), &held_htlc_available_om);
 	for i in 0..2 {
 		assert!(nodes[2]
 			.onion_messenger
 			.next_onion_message_for_peer(nodes[i].node.get_our_node_id())
+			.map(expect_onion_message_v1)
 			.is_none());
 	}
 }
@@ -2088,7 +2157,7 @@ fn expired_static_invoice_payment_path() {
 	.1;
 	nodes[0]
 		.onion_messenger
-		.handle_onion_message(nodes[2].node.get_our_node_id(), &release_held_htlc_om);
+		.handle_onion_message_v1(nodes[2].node.get_our_node_id(), &release_held_htlc_om);
 
 	let mut events = nodes[0].node.get_and_clear_pending_msg_events();
 	assert_eq!(events.len(), 1);
@@ -2136,31 +2205,38 @@ fn ignore_expired_offer_paths_request() {
 	let offer_paths_req = recipient
 		.onion_messenger
 		.next_onion_message_for_peer(server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	assert!(matches!(
-		server.onion_messenger.peel_onion_message(&offer_paths_req).unwrap(),
-		PeeledOnion::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _)
+		server.onion_messenger.peel_onion_message_v1(&offer_paths_req).unwrap(),
+		PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _)
 	));
 	recipient.onion_messenger.release_pending_msgs(); // Ignore redundant paths requests
 
 	// Prior to the config path expiry the server will respond with offer_paths:
-	server.onion_messenger.handle_onion_message(recipient.node.get_our_node_id(), &offer_paths_req);
+	server
+		.onion_messenger
+		.handle_onion_message_v1(recipient.node.get_our_node_id(), &offer_paths_req);
 	let offer_paths = server
 		.onion_messenger
 		.next_onion_message_for_peer(recipient.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	assert!(matches!(
-		recipient.onion_messenger.peel_onion_message(&offer_paths).unwrap(),
-		PeeledOnion::AsyncPayments(AsyncPaymentsMessage::OfferPaths(_), _, _)
+		recipient.onion_messenger.peel_onion_message_v1(&offer_paths).unwrap(),
+		PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::OfferPaths(_), _, _)
 	));
 	server.onion_messenger.release_pending_msgs(); // Ignore redundant offer_paths
 
 	// After the config path expiry the offer paths request will be ignored:
 	advance_time_by(OFFER_PATHS_REQ_RELATIVE_EXPIRY + Duration::from_secs(1), server);
-	server.onion_messenger.handle_onion_message(recipient.node.get_our_node_id(), &offer_paths_req);
+	server
+		.onion_messenger
+		.handle_onion_message_v1(recipient.node.get_our_node_id(), &offer_paths_req);
 	assert!(server
 		.onion_messenger
 		.next_onion_message_for_peer(recipient.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.is_none());
 }
 
@@ -2186,37 +2262,43 @@ fn ignore_expired_offer_paths_message() {
 	let offer_paths_req = recipient
 		.onion_messenger
 		.next_onion_message_for_peer(server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	recipient.onion_messenger.release_pending_msgs(); // Ignore redundant paths requests
-	server.onion_messenger.handle_onion_message(recipient.node.get_our_node_id(), &offer_paths_req);
+	server
+		.onion_messenger
+		.handle_onion_message_v1(recipient.node.get_our_node_id(), &offer_paths_req);
 	let offer_paths = server
 		.onion_messenger
 		.next_onion_message_for_peer(recipient.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	assert!(matches!(
-		recipient.onion_messenger.peel_onion_message(&offer_paths).unwrap(),
-		PeeledOnion::AsyncPayments(AsyncPaymentsMessage::OfferPaths(_), _, _)
+		recipient.onion_messenger.peel_onion_message_v1(&offer_paths).unwrap(),
+		PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::OfferPaths(_), _, _)
 	));
 
 	// Prior to expiry of the offer_paths_request reply path, the recipient will respond to
 	// offer_paths with serve_static_invoice.
-	recipient.onion_messenger.handle_onion_message(server.node.get_our_node_id(), &offer_paths);
+	recipient.onion_messenger.handle_onion_message_v1(server.node.get_our_node_id(), &offer_paths);
 	let serve_static_invoice = recipient
 		.onion_messenger
 		.next_onion_message_for_peer(server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	assert!(matches!(
-		server.onion_messenger.peel_onion_message(&serve_static_invoice).unwrap(),
-		PeeledOnion::AsyncPayments(AsyncPaymentsMessage::ServeStaticInvoice(_), _, _)
+		server.onion_messenger.peel_onion_message_v1(&serve_static_invoice).unwrap(),
+		PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::ServeStaticInvoice(_), _, _)
 	));
 
 	// Manually advance time for the recipient so they will perceive the offer_paths message as being
 	// sent over an expired reply path, and not respond with serve_static_invoice.
 	advance_time_by(TEST_TEMP_REPLY_PATH_RELATIVE_EXPIRY + Duration::from_secs(1), recipient);
-	recipient.onion_messenger.handle_onion_message(server.node.get_our_node_id(), &offer_paths);
+	recipient.onion_messenger.handle_onion_message_v1(server.node.get_our_node_id(), &offer_paths);
 	assert!(recipient
 		.onion_messenger
 		.next_onion_message_for_peer(server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.is_none());
 }
 
@@ -2245,10 +2327,11 @@ fn limit_offer_paths_requests() {
 		let offer_paths_req = recipient
 			.onion_messenger
 			.next_onion_message_for_peer(server.node.get_our_node_id())
+			.map(expect_onion_message_v1)
 			.unwrap();
 		assert!(matches!(
-			server.onion_messenger.peel_onion_message(&offer_paths_req).unwrap(),
-			PeeledOnion::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _)
+			server.onion_messenger.peel_onion_message_v1(&offer_paths_req).unwrap(),
+			PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _)
 		));
 		recipient.onion_messenger.release_pending_msgs(); // Ignore redundant paths requests
 	}
@@ -2259,6 +2342,7 @@ fn limit_offer_paths_requests() {
 	assert!(recipient
 		.onion_messenger
 		.next_onion_message_for_peer(server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.is_none());
 
 	// On the next timer tick, more offer paths requests should be allowed to go through.
@@ -2266,10 +2350,11 @@ fn limit_offer_paths_requests() {
 	let offer_paths_req = recipient
 		.onion_messenger
 		.next_onion_message_for_peer(server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	assert!(matches!(
-		server.onion_messenger.peel_onion_message(&offer_paths_req).unwrap(),
-		PeeledOnion::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _)
+		server.onion_messenger.peel_onion_message_v1(&offer_paths_req).unwrap(),
+		PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _)
 	));
 }
 
@@ -2316,21 +2401,24 @@ fn limit_serve_static_invoice_requests() {
 	assert!(recipient
 		.onion_messenger
 		.next_onion_message_for_peer(server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.is_none());
 
 	// If the recipient now receives new offer_paths, they should not attempt to build new offers as
 	// they already have enough.
 	server
 		.onion_messenger
-		.handle_onion_message(recipient.node.get_our_node_id(), &offer_paths_req.unwrap());
+		.handle_onion_message_v1(recipient.node.get_our_node_id(), &offer_paths_req.unwrap());
 	let offer_paths = server
 		.onion_messenger
 		.next_onion_message_for_peer(recipient.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
-	recipient.onion_messenger.handle_onion_message(server.node.get_our_node_id(), &offer_paths);
+	recipient.onion_messenger.handle_onion_message_v1(server.node.get_our_node_id(), &offer_paths);
 	assert!(recipient
 		.onion_messenger
 		.next_onion_message_for_peer(server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.is_none());
 }
 
@@ -2410,11 +2498,11 @@ fn refresh_static_invoices_for_pending_offers() {
 			.get(&server.node.get_our_node_id())
 			.unwrap()
 			.iter()
-			.find(|msg| match server.onion_messenger.peel_onion_message(&msg).unwrap() {
-				PeeledOnion::AsyncPayments(AsyncPaymentsMessage::ServeStaticInvoice(_), _, _) => {
+			.find(|msg| match server.onion_messenger.peel_onion_message_v1(&msg).unwrap() {
+				PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::ServeStaticInvoice(_), _, _) => {
 					true
 				},
-				PeeledOnion::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _) => {
+				PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _) => {
 					false
 				},
 				_ => panic!("Unexpected message"),
@@ -2472,16 +2560,16 @@ fn refresh_static_invoices_for_used_offers() {
 		.get(&server.node.get_our_node_id())
 		.unwrap()
 		.iter()
-		.find(|msg| match server.onion_messenger.peel_onion_message(&msg).unwrap() {
-			PeeledOnion::AsyncPayments(AsyncPaymentsMessage::ServeStaticInvoice(_), _, _) => true,
-			PeeledOnion::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _) => false,
+		.find(|msg| match server.onion_messenger.peel_onion_message_v1(&msg).unwrap() {
+			PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::ServeStaticInvoice(_), _, _) => true,
+			PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::OfferPathsRequest(_), _, _) => false,
 			_ => panic!("Unexpected message"),
 		})
 		.unwrap();
 
 	server
 		.onion_messenger
-		.handle_onion_message(recipient.node.get_our_node_id(), &serve_static_invoice_om);
+		.handle_onion_message_v1(recipient.node.get_our_node_id(), &serve_static_invoice_om);
 	let mut events = server.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
 	let (updated_invoice, ack_path, invoice_request_path) = match events.pop().unwrap() {
@@ -2506,10 +2594,11 @@ fn refresh_static_invoices_for_used_offers() {
 	let invoice_persisted_om = server
 		.onion_messenger
 		.next_onion_message_for_peer(recipient.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	recipient
 		.onion_messenger
-		.handle_onion_message(server.node.get_our_node_id(), &invoice_persisted_om);
+		.handle_onion_message_v1(server.node.get_our_node_id(), &invoice_persisted_om);
 	assert_eq!(recipient.node.flow.test_get_async_receive_offers().len(), 1);
 
 	// The invoice was just refreshed and persisted. A later timer tick must wait until the next
@@ -2519,8 +2608,8 @@ fn refresh_static_invoices_for_used_offers() {
 	let mut extra_serve_invoices = 0;
 	if let Some(msgs) = pending_oms_after.get(&server.node.get_our_node_id()) {
 		for msg in msgs {
-			if let PeeledOnion::AsyncPayments(AsyncPaymentsMessage::ServeStaticInvoice(_), _, _) =
-				server.onion_messenger.peel_onion_message(&msg).unwrap()
+			if let PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::ServeStaticInvoice(_), _, _) =
+				server.onion_messenger.peel_onion_message_v1(&msg).unwrap()
 			{
 				extra_serve_invoices += 1;
 			}
@@ -2552,7 +2641,7 @@ fn refresh_static_invoices_for_used_offers() {
 	.1;
 	sender
 		.onion_messenger
-		.handle_onion_message(recipient.node.get_our_node_id(), &release_held_htlc_om);
+		.handle_onion_message_v1(recipient.node.get_our_node_id(), &release_held_htlc_om);
 
 	let mut events = sender.node.get_and_clear_pending_msg_events();
 	assert_eq!(events.len(), 1);
@@ -2596,7 +2685,7 @@ fn ignore_expired_static_invoice() {
 	// Check that no Event::PersistStaticInvoice is generated.
 	server
 		.onion_messenger
-		.handle_onion_message(recipient.node.get_our_node_id(), &serve_static_invoice_om);
+		.handle_onion_message_v1(recipient.node.get_our_node_id(), &serve_static_invoice_om);
 	let mut events = server.node.get_and_clear_pending_events();
 	assert!(events.is_empty());
 }
@@ -2621,19 +2710,23 @@ fn ignore_offer_paths_expiry_too_soon() {
 	let offer_paths_req = recipient
 		.onion_messenger
 		.next_onion_message_for_peer(server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	recipient.onion_messenger.release_pending_msgs();
-	server.onion_messenger.handle_onion_message(recipient.node.get_our_node_id(), &offer_paths_req);
+	server
+		.onion_messenger
+		.handle_onion_message_v1(recipient.node.get_our_node_id(), &offer_paths_req);
 	let offer_paths = server
 		.onion_messenger
 		.next_onion_message_for_peer(recipient.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 
 	// Get the blinded path use when manually sending the modified offer_paths message to the
 	// recipient.
 	let offer_paths_req_reply_path =
-		match server.onion_messenger.peel_onion_message(&offer_paths_req) {
-			Ok(PeeledOnion::AsyncPayments(
+		match server.onion_messenger.peel_onion_message_v1(&offer_paths_req) {
+			Ok(PeeledOnionV1::AsyncPayments(
 				AsyncPaymentsMessage::OfferPathsRequest(_),
 				_,
 				reply_path,
@@ -2643,13 +2736,13 @@ fn ignore_offer_paths_expiry_too_soon() {
 
 	// Modify the offer_paths message from the server to indicate that the offer paths expire too
 	// soon.
-	let (mut offer_paths_unwrapped, ctx) = match recipient
-		.onion_messenger
-		.peel_onion_message(&offer_paths)
-	{
-		Ok(PeeledOnion::AsyncPayments(AsyncPaymentsMessage::OfferPaths(msg), ctx, _)) => (msg, ctx),
-		_ => panic!(),
-	};
+	let (mut offer_paths_unwrapped, ctx) =
+		match recipient.onion_messenger.peel_onion_message_v1(&offer_paths) {
+			Ok(PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::OfferPaths(msg), ctx, _)) => {
+				(msg, ctx)
+			},
+			_ => panic!(),
+		};
 	let too_soon_expiry_secs = recipient
 		.node
 		.duration_since_epoch()
@@ -2661,7 +2754,7 @@ fn ignore_offer_paths_expiry_too_soon() {
 	// serve_static_invoice message in response.
 	server
 		.onion_messenger
-		.send_onion_message(
+		.send_onion_message_v1(
 			ParsedOnionMessageContents::<Infallible>::AsyncPayments(
 				AsyncPaymentsMessage::OfferPaths(offer_paths_unwrapped),
 			),
@@ -2675,13 +2768,15 @@ fn ignore_offer_paths_expiry_too_soon() {
 	let offer_paths_expiry_too_soon = server
 		.onion_messenger
 		.next_onion_message_for_peer(recipient.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	recipient
 		.onion_messenger
-		.handle_onion_message(server.node.get_our_node_id(), &offer_paths_expiry_too_soon);
+		.handle_onion_message_v1(server.node.get_our_node_id(), &offer_paths_expiry_too_soon);
 	assert!(recipient
 		.onion_messenger
 		.next_onion_message_for_peer(server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.is_none());
 }
 
@@ -2707,7 +2802,7 @@ fn ignore_duplicate_offer() {
 	assert!(nodes[1].node.get_async_receive_offer().is_ok());
 
 	// Check that the recipient will ignore duplicate offers received.
-	nodes[1].onion_messenger.handle_onion_message(
+	nodes[1].onion_messenger.handle_onion_message_v1(
 		nodes[1].node.get_our_node_id(),
 		&invoice_flow_res.static_invoice_persisted_message,
 	);
@@ -2819,9 +2914,9 @@ fn refresh_unused_offers() {
 		.remove(&server.node.get_our_node_id())
 		.unwrap();
 	assert_eq!(pending_oms.len(), 1);
-	let peeled_om = server.onion_messenger.peel_onion_message(&pending_oms[0]).unwrap();
+	let peeled_om = server.onion_messenger.peel_onion_message_v1(&pending_oms[0]).unwrap();
 	match peeled_om {
-		PeeledOnion::AsyncPayments(AsyncPaymentsMessage::ServeStaticInvoice(msg), _, _) => {
+		PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::ServeStaticInvoice(msg), _, _) => {
 			assert_eq!(msg.invoice.offer_message_paths(), offer.paths());
 		},
 		_ => panic!(),
@@ -2886,7 +2981,7 @@ fn invoice_server_is_not_channel_peer() {
 	.1;
 	sender
 		.onion_messenger
-		.handle_onion_message(recipient.node.get_our_node_id(), &release_held_htlc_om);
+		.handle_onion_message_v1(recipient.node.get_our_node_id(), &release_held_htlc_om);
 
 	// Check that the sender has queued the HTLCs of the async keysend payment.
 	let mut events = sender.node.get_and_clear_pending_msg_events();
@@ -2944,9 +3039,10 @@ fn invoice_request_forwarded_to_async_recipient() {
 	let invreq_om = sender
 		.onion_messenger
 		.next_onion_message_for_peer(always_online_node.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 
-	always_online_node.onion_messenger.handle_onion_message(sender_node_id, &invreq_om);
+	always_online_node.onion_messenger.handle_onion_message_v1(sender_node_id, &invreq_om);
 
 	let mut events = always_online_node.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
@@ -2978,16 +3074,20 @@ fn invoice_request_forwarded_to_async_recipient() {
 	let invreq_om = always_online_node
 		.onion_messenger
 		.next_onion_message_for_peer(async_recipient.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 
-	let static_invoice_om =
-		always_online_node.onion_messenger.next_onion_message_for_peer(sender_node_id).unwrap();
+	let static_invoice_om = always_online_node
+		.onion_messenger
+		.next_onion_message_for_peer(sender_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
 
-	let peeled_msg = async_recipient.onion_messenger.peel_onion_message(&invreq_om).unwrap();
-	assert!(matches!(peeled_msg, PeeledOnion::Offers(OffersMessage::InvoiceRequest(_), _, _)));
+	let peeled_msg = async_recipient.onion_messenger.peel_onion_message_v1(&invreq_om).unwrap();
+	assert!(matches!(peeled_msg, PeeledOnionV1::Offers(OffersMessage::InvoiceRequest(_), _, _)));
 
-	let peeled_msg = sender.onion_messenger.peel_onion_message(&static_invoice_om).unwrap();
-	assert!(matches!(peeled_msg, PeeledOnion::Offers(OffersMessage::StaticInvoice(_), _, _)));
+	let peeled_msg = sender.onion_messenger.peel_onion_message_v1(&static_invoice_om).unwrap();
+	assert!(matches!(peeled_msg, PeeledOnionV1::Offers(OffersMessage::StaticInvoice(_), _, _)));
 }
 
 /// Rewrites the introduction node of a blinded message path from a short channel id to the given
@@ -3065,10 +3165,18 @@ fn forwarded_invoice_request_loop_is_dropped() {
 
 	// The payer's invoice request reaches the server through the recipient, which is the
 	// introduction node of the offer path.
-	let invreq_om = sender.onion_messenger.next_onion_message_for_peer(recipient_node_id).unwrap();
-	recipient.onion_messenger.handle_onion_message(sender_node_id, &invreq_om);
-	let invreq_om = recipient.onion_messenger.next_onion_message_for_peer(server_node_id).unwrap();
-	invoice_server.onion_messenger.handle_onion_message(recipient_node_id, &invreq_om);
+	let invreq_om = sender
+		.onion_messenger
+		.next_onion_message_for_peer(recipient_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
+	recipient.onion_messenger.handle_onion_message_v1(sender_node_id, &invreq_om);
+	let invreq_om = recipient
+		.onion_messenger
+		.next_onion_message_for_peer(server_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
+	invoice_server.onion_messenger.handle_onion_message_v1(recipient_node_id, &invreq_om);
 
 	let mut events = invoice_server.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
@@ -3102,23 +3210,35 @@ fn forwarded_invoice_request_loop_is_dropped() {
 
 	// The server sends both the forwarded invoice request over the looping path and the static
 	// invoice to the payer via their shared introduction node, the recipient.
-	let forwarded_invreq_om =
-		invoice_server.onion_messenger.next_onion_message_for_peer(recipient_node_id).unwrap();
-	let static_invoice_om =
-		invoice_server.onion_messenger.next_onion_message_for_peer(recipient_node_id).unwrap();
+	let forwarded_invreq_om = invoice_server
+		.onion_messenger
+		.next_onion_message_for_peer(recipient_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
+	let static_invoice_om = invoice_server
+		.onion_messenger
+		.next_onion_message_for_peer(recipient_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
 
 	// The static invoice still makes its way to the payer.
-	recipient.onion_messenger.handle_onion_message(server_node_id, &static_invoice_om);
-	let static_invoice_om =
-		recipient.onion_messenger.next_onion_message_for_peer(sender_node_id).unwrap();
-	let peeled_msg = sender.onion_messenger.peel_onion_message(&static_invoice_om).unwrap();
-	assert!(matches!(peeled_msg, PeeledOnion::Offers(OffersMessage::StaticInvoice(_), _, _)));
+	recipient.onion_messenger.handle_onion_message_v1(server_node_id, &static_invoice_om);
+	let static_invoice_om = recipient
+		.onion_messenger
+		.next_onion_message_for_peer(sender_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
+	let peeled_msg = sender.onion_messenger.peel_onion_message_v1(&static_invoice_om).unwrap();
+	assert!(matches!(peeled_msg, PeeledOnionV1::Offers(OffersMessage::StaticInvoice(_), _, _)));
 
 	// The forwarded invoice request loops back to the server through the introduction node.
-	recipient.onion_messenger.handle_onion_message(server_node_id, &forwarded_invreq_om);
-	let looped_invreq_om =
-		recipient.onion_messenger.next_onion_message_for_peer(server_node_id).unwrap();
-	invoice_server.onion_messenger.handle_onion_message(recipient_node_id, &looped_invreq_om);
+	recipient.onion_messenger.handle_onion_message_v1(server_node_id, &forwarded_invreq_om);
+	let looped_invreq_om = recipient
+		.onion_messenger
+		.next_onion_message_for_peer(server_node_id)
+		.map(expect_onion_message_v1)
+		.unwrap();
+	invoice_server.onion_messenger.handle_onion_message_v1(recipient_node_id, &looped_invreq_om);
 
 	// The server neither serves the request again nor forwards it once more, which would otherwise
 	// continue until the static invoice request paths expire.
@@ -3126,8 +3246,13 @@ fn forwarded_invoice_request_loop_is_dropped() {
 	assert!(invoice_server
 		.onion_messenger
 		.next_onion_message_for_peer(recipient_node_id)
+		.map(expect_onion_message_v1)
 		.is_none());
-	assert!(invoice_server.onion_messenger.next_onion_message_for_peer(sender_node_id).is_none());
+	assert!(invoice_server
+		.onion_messenger
+		.next_onion_message_for_peer(sender_node_id)
+		.map(expect_onion_message_v1)
+		.is_none());
 }
 
 #[test]
@@ -3181,7 +3306,7 @@ fn async_payment_e2e() {
 	// Forward invreq to server, pass static invoice back, check that htlc was locked in/monitor was
 	// added
 	let (peer_id, invreq_om) = extract_invoice_request_om(sender, &[sender_lsp, invoice_server]);
-	invoice_server.onion_messenger.handle_onion_message(peer_id, &invreq_om);
+	invoice_server.onion_messenger.handle_onion_message_v1(peer_id, &invreq_om);
 
 	let mut events = invoice_server.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
@@ -3213,10 +3338,11 @@ fn async_payment_e2e() {
 	let held_htlc_om_to_inv_server = sender
 		.onion_messenger
 		.next_onion_message_for_peer(invoice_server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	invoice_server
 		.onion_messenger
-		.handle_onion_message(sender_lsp.node.get_our_node_id(), &held_htlc_om_to_inv_server);
+		.handle_onion_message_v1(sender_lsp.node.get_our_node_id(), &held_htlc_om_to_inv_server);
 
 	// Get the held_htlc OM from the interception event.
 	let mut events_rc = core::cell::RefCell::new(Vec::new());
@@ -3229,17 +3355,18 @@ fn async_payment_e2e() {
 				// At least one of the intercepted onion messages will be an invoice request that the
 				// invoice server is attempting to forward to the recipient, ignore that as we're testing
 				// the static invoice flow
-				let peeled_onion = recipient.onion_messenger.peel_onion_message(&message).unwrap();
+				let peeled_onion =
+					recipient.onion_messenger.peel_onion_message_v1(&message).unwrap();
 				if matches!(
 					peeled_onion,
-					PeeledOnion::Offers(OffersMessage::InvoiceRequest { .. }, _, _)
+					PeeledOnionV1::Offers(OffersMessage::InvoiceRequest { .. }, _, _)
 				) {
 					return None;
 				}
 
 				assert!(matches!(
 					peeled_onion,
-					PeeledOnion::AsyncPayments(AsyncPaymentsMessage::HeldHtlcAvailable(_), _, _)
+					PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::HeldHtlcAvailable(_), _, _)
 				));
 				Some(message)
 			} else {
@@ -3264,10 +3391,10 @@ fn async_payment_e2e() {
 	// Now that the recipient is online, the payment can complete.
 	recipient
 		.onion_messenger
-		.handle_onion_message(invoice_server.node.get_our_node_id(), &held_htlc_om);
+		.handle_onion_message_v1(invoice_server.node.get_our_node_id(), &held_htlc_om);
 	let (peer_id, release_htlc_om) =
 		extract_release_htlc_oms(recipient, &[sender, sender_lsp, invoice_server]).pop().unwrap();
-	sender_lsp.onion_messenger.handle_onion_message(peer_id, &release_htlc_om);
+	sender_lsp.onion_messenger.handle_onion_message_v1(peer_id, &release_htlc_om);
 
 	sender_lsp.node.process_pending_htlc_forwards();
 	let mut events = sender_lsp.node.get_and_clear_pending_msg_events();
@@ -3328,7 +3455,7 @@ fn held_htlc_timeout() {
 		extract_held_htlc_available_oms(sender, &[sender_lsp, invoice_server, recipient])
 			.pop()
 			.unwrap();
-	recipient.onion_messenger.handle_onion_message(peer_id, &held_htlc_om);
+	recipient.onion_messenger.handle_onion_message_v1(peer_id, &held_htlc_om);
 
 	// Extract the release_htlc_om, but don't deliver it to the sender's LSP.
 	let _ = extract_release_htlc_oms(recipient, &[sender, sender_lsp, invoice_server]);
@@ -3484,15 +3611,15 @@ fn do_intercepted_hold_htlc(replay_release: bool) {
 
 	let (peer_id, held_htlc_om) =
 		extract_held_htlc_available_oms(sender, &[lsp, recipient, &nodes[2]]).pop().unwrap();
-	recipient.onion_messenger.handle_onion_message(peer_id, &held_htlc_om);
+	recipient.onion_messenger.handle_onion_message_v1(peer_id, &held_htlc_om);
 	let (peer_id, release_htlc_om) =
 		extract_release_htlc_oms(recipient, &[sender, lsp]).pop().unwrap();
-	lsp.onion_messenger.handle_onion_message(peer_id, &release_htlc_om);
+	lsp.onion_messenger.handle_onion_message_v1(peer_id, &release_htlc_om);
 	if replay_release {
 		// Repeat the authentic recipient release while the first release's `HTLCIntercepted`
 		// event still awaits the application's handler. The repeat should be ignored, leaving a
 		// single `HTLCIntercepted` event below.
-		lsp.onion_messenger.handle_onion_message(peer_id, &release_htlc_om);
+		lsp.onion_messenger.handle_onion_message_v1(peer_id, &release_htlc_om);
 	}
 	lsp.node.process_pending_htlc_forwards();
 
@@ -3584,7 +3711,7 @@ fn async_payment_mpp() {
 	let (_, peer_id, static_invoice_om) = build_async_offer_and_init_payment(amt_msat, &nodes);
 
 	// The sender should lock in the held HTLCs with their LSPs right after receiving the static invoice.
-	sender.onion_messenger.handle_onion_message(peer_id, &static_invoice_om);
+	sender.onion_messenger.handle_onion_message_v1(peer_id, &static_invoice_om);
 	check_added_monitors(sender, 2);
 	let mut events = sender.node.get_and_clear_pending_msg_events();
 	assert_eq!(events.len(), 2);
@@ -3619,15 +3746,15 @@ fn async_payment_mpp() {
 	// Expect at least 1 held_htlc OM per HTLC
 	assert!(held_htlc_oms.len() >= 2);
 	for (peer_id, held_htlc_om) in held_htlc_oms {
-		recipient.onion_messenger.handle_onion_message(peer_id, &held_htlc_om);
+		recipient.onion_messenger.handle_onion_message_v1(peer_id, &held_htlc_om);
 	}
 	let release_htlc_oms = extract_release_htlc_oms(recipient, &[sender, lsp_a, lsp_b]);
 	assert!(release_htlc_oms.len() >= 2);
 	for (peer_id, release_htlc_om) in release_htlc_oms {
 		// Just give the OM to both LSPs for testing simplicity, only the correct one will successfully
 		// parse it
-		lsp_a.onion_messenger.handle_onion_message(peer_id, &release_htlc_om);
-		lsp_b.onion_messenger.handle_onion_message(peer_id, &release_htlc_om);
+		lsp_a.onion_messenger.handle_onion_message_v1(peer_id, &release_htlc_om);
+		lsp_b.onion_messenger.handle_onion_message_v1(peer_id, &release_htlc_om);
 	}
 
 	let expected_path: &[&Node] = &[recipient];
@@ -3772,14 +3899,14 @@ fn release_htlc_races_htlc_onion_decode() {
 		extract_held_htlc_available_oms(sender, &[sender_lsp, invoice_server, recipient])
 			.pop()
 			.unwrap();
-	recipient.onion_messenger.handle_onion_message(peer_id, &held_htlc_om);
+	recipient.onion_messenger.handle_onion_message_v1(peer_id, &held_htlc_om);
 
 	// Extract the release_htlc_om and ensure the sender's LSP will release the HTLC on the next call
 	// to process_pending_htlc_forwards, even though the HTLC was not yet officially intercepted when
 	// the release message arrived.
 	let (peer_id, release_htlc_om) =
 		extract_release_htlc_oms(recipient, &[sender, sender_lsp, invoice_server]).pop().unwrap();
-	sender_lsp.onion_messenger.handle_onion_message(peer_id, &release_htlc_om);
+	sender_lsp.onion_messenger.handle_onion_message_v1(peer_id, &release_htlc_om);
 
 	sender_lsp.node.process_pending_htlc_forwards();
 	let mut events = sender_lsp.node.get_and_clear_pending_msg_events();
@@ -3848,7 +3975,7 @@ fn async_payment_e2e_release_before_hold_registered() {
 	sender.node.pay_for_offer(&offer, Some(amt_msat), payment_id, Default::default()).unwrap();
 
 	let (peer_id, invreq_om) = extract_invoice_request_om(sender, &[sender_lsp, invoice_server]);
-	invoice_server.onion_messenger.handle_onion_message(peer_id, &invreq_om);
+	invoice_server.onion_messenger.handle_onion_message_v1(peer_id, &invreq_om);
 
 	let mut events = invoice_server.node.get_and_clear_pending_events();
 	assert_eq!(events.len(), 1);
@@ -3872,7 +3999,7 @@ fn async_payment_e2e_release_before_hold_registered() {
 	// Lock the HTLC in with the sender LSP, but stop before the sender's revoke_and_ack is handed
 	// back to the sender LSP. This reproduces the real LSPS2 timing where ReleaseHeldHtlc can
 	// arrive before the held HTLC is queued for decode on the sender LSP.
-	sender.onion_messenger.handle_onion_message(peer_node_id, &static_invoice_om);
+	sender.onion_messenger.handle_onion_message_v1(peer_node_id, &static_invoice_om);
 	check_added_monitors(sender, 1);
 	let commitment_update = get_htlc_update_msgs(&sender, &sender_lsp.node.get_our_node_id());
 	let update_add = commitment_update.update_add_htlcs[0].clone();
@@ -3891,10 +4018,11 @@ fn async_payment_e2e_release_before_hold_registered() {
 	let held_htlc_om_to_inv_server = sender
 		.onion_messenger
 		.next_onion_message_for_peer(invoice_server.node.get_our_node_id())
+		.map(expect_onion_message_v1)
 		.unwrap();
 	invoice_server
 		.onion_messenger
-		.handle_onion_message(sender_lsp.node.get_our_node_id(), &held_htlc_om_to_inv_server);
+		.handle_onion_message_v1(sender_lsp.node.get_our_node_id(), &held_htlc_om_to_inv_server);
 
 	let mut events_rc = core::cell::RefCell::new(Vec::new());
 	invoice_server.onion_messenger.process_pending_events(&|e| Ok(events_rc.borrow_mut().push(e)));
@@ -3903,17 +4031,18 @@ fn async_payment_e2e_release_before_hold_registered() {
 		.into_iter()
 		.find_map(|ev| {
 			if let Event::OnionMessageIntercepted { message, .. } = ev {
-				let peeled_onion = recipient.onion_messenger.peel_onion_message(&message).unwrap();
+				let peeled_onion =
+					recipient.onion_messenger.peel_onion_message_v1(&message).unwrap();
 				if matches!(
 					peeled_onion,
-					PeeledOnion::Offers(OffersMessage::InvoiceRequest { .. }, _, _)
+					PeeledOnionV1::Offers(OffersMessage::InvoiceRequest { .. }, _, _)
 				) {
 					return None;
 				}
 
 				assert!(matches!(
 					peeled_onion,
-					PeeledOnion::AsyncPayments(AsyncPaymentsMessage::HeldHtlcAvailable(_), _, _)
+					PeeledOnionV1::AsyncPayments(AsyncPaymentsMessage::HeldHtlcAvailable(_), _, _)
 				));
 				Some(message)
 			} else {
@@ -3934,10 +4063,10 @@ fn async_payment_e2e_release_before_hold_registered() {
 
 	recipient
 		.onion_messenger
-		.handle_onion_message(invoice_server.node.get_our_node_id(), &held_htlc_om);
+		.handle_onion_message_v1(invoice_server.node.get_our_node_id(), &held_htlc_om);
 	let (peer_id, release_htlc_om) =
 		extract_release_htlc_oms(recipient, &[sender, sender_lsp, invoice_server]).pop().unwrap();
-	sender_lsp.onion_messenger.handle_onion_message(peer_id, &release_htlc_om);
+	sender_lsp.onion_messenger.handle_onion_message_v1(peer_id, &release_htlc_om);
 
 	// Now let the sender LSP receive the sender's revoke_and_ack and continue processing the held
 	// HTLC, which previously would've resulted in holding the HTLC even though the release message

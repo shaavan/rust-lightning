@@ -1,0 +1,5 @@
+# API Updates
+ * `SendError::InvalidRoute` describes OMv2 routes that are empty, exceed eight
+   hops, contain a self loop, or immediately return to the previous node.
+   OMv2 pathfinding continues to report invalid router results as
+   `SendError::PathNotFound`.
