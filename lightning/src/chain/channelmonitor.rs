@@ -1379,10 +1379,40 @@ impl_ser_tlv_based!(FundingScope, {
 	(13, contribution, option),
 });
 
+/// The previous funding and its commitment data, retained until the splice spending it
+/// reaches `ANTI_REORG_DELAY` confirmations. If the splice is reorged out, a commitment
+/// spending the previous funding may still confirm, and we need its original HTLC data
+/// to process it.
+#[derive(Clone, PartialEq)]
+struct PreviousFunding {
+	funding: FundingScope,
+	current_holder_htlc_data: CommitmentHTLCData,
+	prev_holder_htlc_data: Option<CommitmentHTLCData>,
+	splice_txid: Txid,
+	/// Tracks the block in which the splice spending this funding output confirmed.
+	splice_confirmed_in: Option<(u32, BlockHash)>,
+	/// Tracks the block height at which a closing transaction spent this funding output.
+	spend_height: Option<u32>,
+}
+
+impl_ser_tlv_based!(PreviousFunding, {
+	(0, funding, required),
+	(2, current_holder_htlc_data, required),
+	(4, prev_holder_htlc_data, option),
+	(6, splice_txid, required),
+	(8, splice_confirmed_in, option),
+	(10, spend_height, option),
+});
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct ChannelMonitorImpl<Signer: EcdsaChannelSigner> {
 	funding: FundingScope,
 	pending_funding: Vec<FundingScope>,
+	/// If a reorg removes a splice, a commitment can spend the previous funding output.
+	/// We keep monitoring each output until the splice that spends it reaches
+	/// `ANTI_REORG_DELAY` confirmations. Several splices can lock in during that time,
+	/// so we store the previous funding outputs in order, oldest first.
+	previous_funding: Vec<PreviousFunding>,
 
 	/// True if this channel was configured for manual funding broadcasts. Monitors written by
 	/// versions prior to LDK 0.2 load with `false` until a new update persists it.
@@ -1612,20 +1642,49 @@ pub(crate) struct ChannelMonitorImpl<Signer: EcdsaChannelSigner> {
 	written_by_0_1_or_later: bool,
 }
 
-// Returns a `&FundingScope` for the one we are currently observing/handling commitment transactions
-// for on the chain.
-macro_rules! get_confirmed_funding_scope {
+// Iterate over all funding outputs that could still be spent on-chain,
+// including previous funding outputs that may become spendable after a reorg.
+macro_rules! monitored_funding_scopes {
 	($self: expr) => {
+		core::iter::once(&$self.funding)
+			.chain(&$self.pending_funding)
+			.chain($self.previous_funding.iter().map(|old| &old.funding))
+	};
+}
+
+// If a commitment spends a previous funding output, we use the HTLC data we saved
+// when the splice locked. The channel's HTLCs may have changed since then.
+//
+// We never broadcast those old commitments to force close the channel because
+// we may have already revoked them.
+macro_rules! get_confirmed_funding_scope {
+	($self: expr, for_broadcast) => {
 		$self
 			.alternative_funding_confirmed
-			.map(|(alternative_funding_txid, _, _)| {
+			.map(|(txid, _, _)| {
 				$self
 					.pending_funding
 					.iter()
-					.find(|funding| funding.funding_txid() == alternative_funding_txid)
+					.find(|funding| funding.funding_txid() == txid)
 					.expect("FundingScope for confirmed alternative funding must exist")
 			})
 			.unwrap_or(&$self.funding)
+	};
+	($self: expr, $field: ident) => {
+		$self
+			.previous_funding
+			.iter()
+			.find(|old| old.spend_height.is_some())
+			.map(|old| &old.$field)
+			.unwrap_or(&$self.$field)
+	};
+	($self: expr) => {
+		$self
+			.previous_funding
+			.iter()
+			.find(|old| old.spend_height.is_some())
+			.map(|old| &old.funding)
+			.unwrap_or_else(|| get_confirmed_funding_scope!($self, for_broadcast))
 	};
 }
 
@@ -1637,27 +1696,28 @@ macro_rules! get_confirmed_funding_scope {
 macro_rules! holder_commitment_htlcs {
 	($self: expr, CURRENT) => {{
 		let funding = get_confirmed_funding_scope!($self);
+		let data = get_confirmed_funding_scope!($self, current_holder_htlc_data);
 		funding.current_holder_commitment_tx.nondust_htlcs().iter()
-			.chain($self.current_holder_htlc_data.dust_htlcs.iter().map(|(htlc, _)| htlc))
+			.chain(data.dust_htlcs.iter().map(|(htlc, _)| htlc))
 	}};
 	($self: expr, CURRENT_WITH_SOURCES) => {{
 		let funding = get_confirmed_funding_scope!($self);
-		holder_commitment_htlcs!(
-			&funding.current_holder_commitment_tx, &$self.current_holder_htlc_data
-		)
+		let data = get_confirmed_funding_scope!($self, current_holder_htlc_data);
+		holder_commitment_htlcs!(&funding.current_holder_commitment_tx, data)
 	}};
 	($self: expr, PREV) => {{
 		let funding = get_confirmed_funding_scope!($self);
+		let data = get_confirmed_funding_scope!($self, prev_holder_htlc_data);
 		funding.prev_holder_commitment_tx.as_ref().map(|tx| {
-			let dust_htlcs = $self.prev_holder_htlc_data.as_ref().unwrap().dust_htlcs.iter()
-				.map(|(htlc, _)| htlc);
+			let dust_htlcs = data.as_ref().unwrap().dust_htlcs.iter().map(|(htlc, _)| htlc);
 			tx.nondust_htlcs().iter().chain(dust_htlcs)
 		})
 	}};
 	($self: expr, PREV_WITH_SOURCES) => {{
 		let funding = get_confirmed_funding_scope!($self);
+		let data = get_confirmed_funding_scope!($self, prev_holder_htlc_data);
 		funding.prev_holder_commitment_tx.as_ref().map(|tx| {
-			holder_commitment_htlcs!(tx, $self.prev_holder_htlc_data.as_ref().unwrap())
+			holder_commitment_htlcs!(tx, data.as_ref().unwrap())
 		})
 	}};
 	($commitment_tx: expr, $htlc_data: expr) => {{
@@ -1998,6 +2058,10 @@ pub(crate) fn write_chanmon_internal<Signer: EcdsaChannelSigner, W: Writer>(
 		(47, pending_mon_evs_with_ids, option), // Added and always set in 0.4
 		(49, channel_monitor.funding_spend_confirmed_height, option), // Added in 0.3, backported to 0.1 and 0.2
 		(51, channel_monitor.counterparty_failed_htlcs, required), // Added in 0.4
+		// An older version could see that the channel closed using a previous funding
+		// output but skip the data it needs to claim our funds. An even TLV type makes
+		// older versions refuse to load the monitor when this field is present.
+		(52, channel_monitor.previous_funding, optional_vec),
 	});
 
 	Ok(())
@@ -2152,6 +2216,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 				contribution: None,
 			},
 			pending_funding: vec![],
+			previous_funding: Vec::new(),
 
 			is_manual_broadcast,
 			funding_seen_onchain: false,
@@ -2368,7 +2433,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 	pub fn load_outputs_to_watch<F: chain::Filter, L: Logger>(&self, filter: &F, logger: &L) {
 		let lock = self.inner.lock().unwrap();
 		let logger = WithChannelMonitor::from_impl(logger, &*lock, None);
-		for funding in core::iter::once(&lock.funding).chain(&lock.pending_funding) {
+		for funding in monitored_funding_scopes!(lock) {
 			let funding_outpoint = funding.funding_outpoint();
 			log_trace!(&logger, "Registering funding outpoint {} with the filter to monitor confirmations", &funding_outpoint);
 			let script_pubkey = funding.channel_parameters.make_funding_redeemscript().to_p2wsh();
@@ -2790,6 +2855,9 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 			.chain(inner.onchain_tx_handler.get_relevant_txids().into_iter())
 			.chain(funding_confirmed)
 			.chain(alternative_funding_confirmed)
+			.chain(inner.previous_funding.iter().filter_map(|old| {
+				old.splice_confirmed_in.map(|(height, hash)| (old.splice_txid, height, Some(hash)))
+			}))
 			.collect();
 		txids.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
 		txids.dedup_by_key(|(txid, _, _)| *txid);
@@ -3756,13 +3824,14 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		if holder_commitment_htlcs!(self, PREV).map(|mut htlcs| htlcs.next().is_some()).unwrap_or(false) {
 			return ConfirmationTarget::UrgentOnChainSweep;
 		}
-		if let Some(txid) = self.funding.current_counterparty_commitment_txid {
-			if !self.funding.counterparty_claimable_outpoints.get(&txid).unwrap().is_empty() {
+		let funding = get_confirmed_funding_scope!(self);
+		if let Some(txid) = funding.current_counterparty_commitment_txid {
+			if !funding.counterparty_claimable_outpoints.get(&txid).unwrap().is_empty() {
 				return ConfirmationTarget::UrgentOnChainSweep;
 			}
 		}
-		if let Some(txid) = self.funding.prev_counterparty_commitment_txid {
-			if !self.funding.counterparty_claimable_outpoints.get(&txid).unwrap().is_empty() {
+		if let Some(txid) = funding.prev_counterparty_commitment_txid {
+			if !funding.counterparty_claimable_outpoints.get(&txid).unwrap().is_empty() {
 				return ConfirmationTarget::UrgentOnChainSweep;
 			}
 		}
@@ -3875,6 +3944,16 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 							return true;
 						}
 					}
+				}
+				// If a reorg removes the splice, we may need this preimage to claim an HTLC
+				// on a commitment spending the previous funding output.
+				if self.previous_funding.iter().any(|old| {
+					let funding = &old.funding;
+					core::iter::once(&funding.current_holder_commitment_tx)
+						.chain(&funding.prev_holder_commitment_tx)
+						.any(|tx| tx.nondust_htlcs().iter().any(|htlc| htlc.payment_hash == k))
+				}) {
+					return true;
 				}
 				let contains = if let Some(cn) = counterparty_hash_commitment_number.get(&k) {
 					if *cn < min_idx {
@@ -4329,7 +4408,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		&mut self, generate_monitor_event_with_reason: Option<ClosureReason>,
 		require_funding_seen: bool,
 	) -> (Vec<PackageTemplate>, Vec<TransactionOutputs>) {
-		let funding = get_confirmed_funding_scope!(self);
+		let funding = get_confirmed_funding_scope!(self, for_broadcast);
 		let holder_commitment_tx = &funding.current_holder_commitment_tx;
 		let funding_outp = HolderFundingOutput::build(
 			holder_commitment_tx.clone(),
@@ -4583,51 +4662,58 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		}
 	}
 
-	fn promote_funding(&mut self, new_funding_txid: Txid) -> Result<(), ()> {
-		let prev_funding_txid = self.funding.funding_txid();
-
-		let new_funding = self
-			.pending_funding
-			.iter_mut()
-			.find(|funding| funding.funding_txid() == new_funding_txid);
-		if new_funding.is_none() {
-			return Err(());
+	/// Stop watching a funding output once the splice spending it reaches
+	/// `ANTI_REORG_DELAY` confirmations. Each splice spends the output of the preceding
+	/// transaction, so all earlier splices must have at least as many confirmations.
+	fn prune_previous_funding(&mut self) {
+		let height = self.best_block.height;
+		if let Some(index) = self.previous_funding.iter().rposition(|old| {
+			old.splice_confirmed_in
+				.is_some_and(|(h, _)| height.saturating_sub(h) >= ANTI_REORG_DELAY - 1)
+		}) {
+			for old in self.previous_funding.drain(..=index) {
+				self.outputs_to_watch.remove(&old.funding.funding_txid());
+			}
 		}
-		let mut new_funding = new_funding.unwrap();
+	}
 
-		mem::swap(&mut self.funding, &mut new_funding);
+	/// Clear confirmations from blocks removed by a reorg. The splice and a closing
+	/// transaction spend the same funding output, so either may confirm on the new chain.
+	fn disconnect_previous_funding(&mut self, new_height: u32) {
+		for old in &mut self.previous_funding {
+			if old.splice_confirmed_in.is_some_and(|(h, _)| h > new_height) {
+				old.splice_confirmed_in = None;
+			}
+			if old.spend_height.is_some_and(|h| h > new_height) {
+				old.spend_height = None;
+			}
+		}
+	}
+
+	fn promote_funding(&mut self, new_funding_txid: Txid) -> Result<(), ()> {
+		let index = self
+			.pending_funding
+			.iter()
+			.position(|funding| funding.funding_txid() == new_funding_txid)
+			.ok_or(())?;
+		let previous = mem::replace(&mut self.funding, self.pending_funding.remove(index));
 		self.onchain_tx_handler.update_after_renegotiated_funding_locked(
 			self.funding.channel_parameters.clone(),
 			self.funding.current_holder_commitment_tx.clone(),
 			self.funding.prev_holder_commitment_tx.clone(),
 		);
 
-		// It's possible that no commitment updates happened during the lifecycle of the pending
-		// splice's `FundingScope` that was promoted. If so, our `prev_holder_htlc_data` is
-		// now irrelevant, since there's no valid previous commitment that exists for the current
-		// funding transaction that could be broadcast.
-		if self.funding.prev_holder_commitment_tx.is_none() {
-			self.prev_holder_htlc_data.take();
-		}
-
-		let no_further_updates_allowed = self.no_further_updates_allowed();
-
-		// The swap above places the previous `FundingScope` into `pending_funding`.
+		// The remaining candidates spend inputs shared with the locked transaction,
+		// so they cannot confirm alongside it.
 		for funding in &self.pending_funding {
 			self.outputs_to_watch.remove(&funding.funding_txid());
 		}
-		let mut discarded_funding = Vec::new();
-		mem::swap(&mut self.pending_funding, &mut discarded_funding);
-		self.funding_tx_confirmed_in = None;
-		let discarded_funding = discarded_funding
-			.into_iter()
-			// The previous funding is filtered out since it was already locked, so nothing needs to
-			// be discarded.
-			.filter(|funding| {
-				no_further_updates_allowed && funding.funding_txid() != prev_funding_txid
-			});
-		self.queue_discard_funding_event(discarded_funding);
+		let discarded_funding = mem::take(&mut self.pending_funding);
+		if self.no_further_updates_allowed() {
+			self.queue_discard_funding_event(discarded_funding.into_iter());
+		}
 
+		self.funding_tx_confirmed_in = None;
 		if let Some((alternative_funding_txid, conf_height, conf_hash)) =
 			self.alternative_funding_confirmed.take()
 		{
@@ -4638,6 +4724,28 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			if alternative_funding_txid == new_funding_txid {
 				self.funding_tx_confirmed_in = conf_hash.map(|conf_hash| (conf_height, conf_hash));
 			}
+		}
+
+		// A splice spends the previous funding output, which a commitment could still
+		// spend after a reorg. A fee bump replaces the funding transaction itself.
+		if self.funding.is_splice() {
+			self.previous_funding.push(PreviousFunding {
+				funding: previous,
+				current_holder_htlc_data: self.current_holder_htlc_data.clone(),
+				prev_holder_htlc_data: self.prev_holder_htlc_data.clone(),
+				splice_txid: new_funding_txid,
+				splice_confirmed_in: self.funding_tx_confirmed_in,
+				spend_height: None,
+			});
+			self.prune_previous_funding();
+		} else {
+			self.outputs_to_watch.remove(&previous.funding_txid());
+		}
+
+		// If the new funding still has only its first commitment, the previous holder
+		// HTLC data belongs solely to the old funding.
+		if self.funding.prev_holder_commitment_tx.is_none() {
+			self.prev_holder_htlc_data.take();
 		}
 
 		Ok(())
@@ -5368,8 +5476,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// to provide the signer. Since this is intended to be called during
 		// `Persist::update_persisted_channel`, the monitor should have already had the update
 		// applied.
-		let channel_parameters = core::iter::once(&self.funding)
-			.chain(&self.pending_funding)
+		let channel_parameters = monitored_funding_scopes!(self)
 			.find(|funding| funding.counterparty_claimable_outpoints.contains_key(commitment_txid))
 			.map(|funding| &funding.channel_parameters)
 			.ok_or(())?;
@@ -5943,7 +6050,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			}
 			// If we have generated claims for counterparty_commitment_txid earlier, we can rely on always
 			// having claim related htlcs for counterparty_commitment_txid in counterparty_claimable_outpoints.
-			for funding in core::iter::once(&self.funding).chain(self.pending_funding.iter()) {
+			for funding in monitored_funding_scopes!(self) {
 				let mut found_claim = false;
 				for (htlc, _) in funding.counterparty_claimable_outpoints.get(counterparty_commitment_txid).unwrap_or(&vec![]) {
 					let mut outpoint = BitcoinOutPoint { txid: *counterparty_commitment_txid, vout: 0 };
@@ -5962,7 +6069,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// Cancel any pending claims for any holder commitments in case they had previously
 		// confirmed or been signed (in which case we will start attempting to claim without
 		// waiting for confirmation).
-		for funding in core::iter::once(&self.funding).chain(self.pending_funding.iter()) {
+		for funding in monitored_funding_scopes!(self) {
 			if funding.current_holder_commitment_tx.trust().txid() != *confirmed_commitment_txid {
 				let mut found_claim = false;
 				let txid = funding.current_holder_commitment_tx.trust().txid();
@@ -6086,6 +6193,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			self.best_block = BlockLocator::new(block_hash, height);
 			log_trace!(logger, "Best block re-orged, replaced with new block {} at height {}", block_hash, height);
 			self.onchain_events_awaiting_threshold_conf.retain(|ref entry| entry.height <= height);
+			self.disconnect_previous_funding(height);
 
 			let conf_target = self.closure_conf_target();
 			self.onchain_tx_handler.blocks_disconnected(
@@ -6188,6 +6296,23 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				}
 			}
 
+			// A splice can confirm after lock-in or confirm again after a reorg. Check its
+			// txid first so we don't mistake a single-input splice for a channel close.
+			if let Some(old) = self.previous_funding.iter_mut().find(|old| old.splice_txid == txid) {
+				if old.splice_confirmed_in.is_none() {
+					old.splice_confirmed_in = Some((height, block_hash));
+					// If a reorg replaces a closing transaction with the splice, the channel
+					// stays closed. We now need to broadcast our commitment spending the
+					// new funding output.
+					if self.funding_spend_seen && txid == self.funding.funding_txid() {
+						let holder_txid = self.funding.current_holder_commitment_tx.trust().txid();
+						self.cancel_prev_commitment_claims(&logger, &holder_txid);
+						should_broadcast_commitment = true;
+					}
+				}
+				continue 'tx_iter;
+			}
+
 			// A splice/dual-funded RBF transaction has confirmed. We can't promote the
 			// `FundingScope` scope until we see the
 			// [`ChannelMonitorUpdateStep::RenegotiatedFundingLocked`] for it, but we track the txid
@@ -6262,20 +6387,19 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				// commitment transactions and HTLC transactions will all only ever have one input
 				// (except for HTLC transactions for channels with anchor outputs), which is an easy
 				// way to filter out any potential non-matching txn for lazy filters.
-				if let Some(funding_txid_spent) = core::iter::once(&self.funding)
-					.chain(self.pending_funding.iter())
+				if let Some(funding_txid_spent) = monitored_funding_scopes!(self)
 					.find(|funding| {
 						let funding_outpoint = funding.funding_outpoint().into_bitcoin_outpoint();
 						funding_outpoint == tx.input[0].previous_output
 					})
 					.map(|funding| funding.funding_txid())
 				{
-					assert_eq!(
-						funding_txid_spent,
-						self.alternative_funding_confirmed
-							.map(|(txid, _, _)| txid)
-							.unwrap_or_else(|| self.funding.funding_txid())
-					);
+					if let Some(old) = self.previous_funding.iter_mut()
+						.find(|old| old.funding.funding_txid() == funding_txid_spent)
+					{
+						old.spend_height = Some(height);
+					}
+					assert_eq!(funding_txid_spent, get_confirmed_funding_scope!(self).funding_txid());
 					log_info!(logger, "Channel closed by funding output spend in txid {txid}");
 					if !self.funding_spend_seen {
 						self.push_monitor_event(MonitorEvent::CommitmentTxConfirmed(()));
@@ -6437,6 +6561,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 				}
 			}
 		}
+
+		self.prune_previous_funding();
 
 		// Find which on-chain events have reached their confirmation threshold.
 		let (onchain_events_reaching_threshold_conf, onchain_events_awaiting_threshold_conf): (Vec<_>, Vec<_>) =
@@ -6663,6 +6789,8 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		assert!(self.best_block.height > fork_point.height,
 			"Blocks disconnected must indicate disconnection from the current best height, i.e. the new chain tip must be lower than the previous best height");
 
+		self.disconnect_previous_funding(new_height);
+
 		//We may discard:
 		//- htlc update there as failure-trigger tx (revoked commitment tx, non-revoked commitment tx, HTLC-timeout tx) has been disconnected
 		//- maturing spendable output has transaction paying us has been disconnected
@@ -6723,6 +6851,15 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			}
 		}
 
+		for old in &mut self.previous_funding {
+			if old.splice_txid == *txid {
+				old.splice_confirmed_in = None;
+			}
+			if old.spend_height.zip(removed_height).is_some_and(|(h, removed)| h >= removed) {
+				old.spend_height = None;
+			}
+		}
+
 		if let Some(removed_height) = removed_height {
 			log_info!(logger, "transaction_unconfirmed of txid {} implies height {} was reorg'd out", txid, removed_height);
 			self.onchain_events_awaiting_threshold_conf.retain(|ref entry| if entry.height >= removed_height {
@@ -6772,10 +6909,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 	#[rustfmt::skip]
 	fn filter_block<'a>(&self, txdata: &TransactionData<'a>) -> Vec<&'a Transaction> {
 		let mut matched_txn = new_hash_set();
-		let funding_outputs: Vec<_> = self
-			.pending_funding
-			.iter()
-			.chain(Some(&self.funding))
+		let funding_outputs: Vec<_> = monitored_funding_scopes!(self)
 			.map(|f| (
 				f.funding_outpoint().index,
 				f.channel_parameters.make_funding_redeemscript().to_p2wsh(),
@@ -7476,6 +7610,7 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 		let mut first_negotiated_funding_txo = RequiredWrapper(None);
 		let mut channel_parameters = None;
 		let mut pending_funding = None;
+		let mut previous_funding = None;
 		let mut legacy_alternative_funding_confirmed: Option<(Txid, u32)> = None;
 		let mut is_manual_broadcast = RequiredWrapper(None);
 		let mut funding_seen_onchain = RequiredWrapper(None);
@@ -7514,6 +7649,7 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 			(47, pending_mon_evs_with_ids, optional_vec), // Added and always set in 0.4
 			(49, funding_spend_confirmed_height, option), // Added in 0.3, backported to 0.1 and 0.2
 			(51, counterparty_failed_htlcs, option), // Added in 0.4
+			(52, previous_funding, optional_vec),
 		});
 		if let Some(previous_blocks) = best_block_previous_blocks {
 			best_block.previous_blocks = previous_blocks;
@@ -7654,6 +7790,7 @@ impl<'a, 'b, ES: EntropySource, SP: SignerProvider> ReadableArgs<(&'a ES, &'b SP
 				contribution: current_funding_contribution,
 			},
 			pending_funding: pending_funding.unwrap_or(vec![]),
+			previous_funding: previous_funding.unwrap_or_default(),
 			is_manual_broadcast: is_manual_broadcast.0.unwrap(),
 			// Older monitors prior to LDK 0.2 assume this is `true` when absent
 			// during upgrade so holder broadcasts aren't gated unexpectedly.
