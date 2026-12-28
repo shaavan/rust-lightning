@@ -10,9 +10,12 @@
 #![cfg_attr(not(test), allow(unused_imports))]
 
 use crate::chain::chaininterface::{FundingPurpose, TransactionType, FEERATE_FLOOR_SATS_PER_KW};
-use crate::chain::channelmonitor::{ANTI_REORG_DELAY, LATENCY_GRACE_PERIOD_BLOCKS};
+use crate::chain::channelmonitor::{
+	Balance, BalanceSource, ChannelMonitor, MonitorEvent, ANTI_REORG_DELAY,
+	LATENCY_GRACE_PERIOD_BLOCKS,
+};
 use crate::chain::transaction::OutPoint;
-use crate::chain::{ChannelMonitorUpdateStatus, ClaimId, Confirm};
+use crate::chain::{BlockLocator, ChannelMonitorUpdateStatus, ClaimId, Confirm};
 use crate::events::bump_transaction::BumpTransactionEvent;
 use crate::events::{
 	ClosureReason, Event, FundingInfo, HTLCHandlingFailureType, NegotiationFailureReason,
@@ -41,7 +44,7 @@ use crate::types::features::ChannelTypeFeatures;
 use crate::types::string::UntrustedString;
 use crate::util::config::UserConfig;
 use crate::util::errors::APIError;
-use crate::util::ser::Writeable;
+use crate::util::ser::{ReadableArgs, Writeable};
 use crate::util::test_channel_signer::SignerOp;
 use crate::util::test_utils::{TestLogger, TestWalletSource};
 use crate::util::wallet_utils::{
@@ -847,13 +850,14 @@ fn lock_splice_after_blocks_expecting_failed_rbf<'a, 'b, 'c, 'd>(
 
 pub fn lock_splice<'a, 'b, 'c, 'd>(
 	node_a: &'a Node<'b, 'c, 'd>, node_b: &'a Node<'b, 'c, 'd>,
-	splice_locked_for_node_b: &msgs::SpliceLocked, is_0conf: bool, expected_discard_txids: &[Txid],
+	splice_locked_for_node_b: &msgs::SpliceLocked, defer_announcement: bool,
+	expected_discard_txids: &[Txid],
 ) -> SpliceLockedResult {
 	lock_splice_with_expected_failed_rbf(
 		node_a,
 		node_b,
 		splice_locked_for_node_b,
-		is_0conf,
+		defer_announcement,
 		expected_discard_txids,
 		[None, None],
 	)
@@ -861,8 +865,8 @@ pub fn lock_splice<'a, 'b, 'c, 'd>(
 
 fn lock_splice_with_expected_failed_rbf<'a, 'b, 'c, 'd>(
 	node_a: &'a Node<'b, 'c, 'd>, node_b: &'a Node<'b, 'c, 'd>,
-	splice_locked_for_node_b: &msgs::SpliceLocked, is_0conf: bool, expected_discard_txids: &[Txid],
-	expected_failed_rbf: [Option<&FundingContribution>; 2],
+	splice_locked_for_node_b: &msgs::SpliceLocked, defer_announcement: bool,
+	expected_discard_txids: &[Txid], expected_failed_rbf: [Option<&FundingContribution>; 2],
 ) -> SpliceLockedResult {
 	let prev_funding_txid = node_a
 		.chain_monitor
@@ -874,7 +878,7 @@ fn lock_splice_with_expected_failed_rbf<'a, 'b, 'c, 'd>(
 		node_a,
 		node_b,
 		splice_locked_for_node_b,
-		is_0conf,
+		defer_announcement,
 		expected_discard_txids,
 		prev_funding_txid,
 		expected_failed_rbf,
@@ -883,8 +887,9 @@ fn lock_splice_with_expected_failed_rbf<'a, 'b, 'c, 'd>(
 
 fn complete_splice_locked_exchange<'a, 'b, 'c, 'd>(
 	node_a: &'a Node<'b, 'c, 'd>, node_b: &'a Node<'b, 'c, 'd>,
-	splice_locked_for_node_b: &msgs::SpliceLocked, is_0conf: bool, expected_discard_txids: &[Txid],
-	prev_funding_txid: Txid, expected_failed_rbf: [Option<&FundingContribution>; 2],
+	splice_locked_for_node_b: &msgs::SpliceLocked, defer_announcement: bool,
+	expected_discard_txids: &[Txid], prev_funding_txid: Txid,
+	expected_failed_rbf: [Option<&FundingContribution>; 2],
 ) -> SpliceLockedResult {
 	let node_id_a = node_a.node.get_our_node_id();
 	let node_id_b = node_b.node.get_our_node_id();
@@ -901,13 +906,13 @@ fn complete_splice_locked_exchange<'a, 'b, 'c, 'd>(
 		.is_some()
 		.then(|| msg_events.pop().unwrap());
 
-	assert_eq!(msg_events.len(), if is_0conf { 1 } else { 2 }, "{msg_events:?}");
+	assert_eq!(msg_events.len(), if defer_announcement { 1 } else { 2 }, "{msg_events:?}");
 	if let MessageSendEvent::SendSpliceLocked { msg, .. } = msg_events.remove(0) {
 		node_a.node.handle_splice_locked(node_id_b, &msg);
 	} else {
 		panic!();
 	}
-	if !is_0conf {
+	if !defer_announcement {
 		if let MessageSendEvent::SendAnnouncementSignatures { msg, .. } = msg_events.remove(0) {
 			node_a.node.handle_announcement_signatures(node_id_b, &msg);
 		} else {
@@ -958,7 +963,7 @@ fn complete_splice_locked_exchange<'a, 'b, 'c, 'd>(
 	}
 
 	let mut node_a_stfu = None;
-	if !is_0conf {
+	if !defer_announcement {
 		let mut msg_events = node_a.node.get_and_clear_pending_msg_events();
 
 		// If node_a had a pending QuiescentAction, filter out the stfu message.
@@ -986,10 +991,12 @@ fn complete_splice_locked_exchange<'a, 'b, 'c, 'd>(
 		}
 	}
 
-	// Remove the corresponding outputs and transactions the chain source is watching for the
-	// old funding as it is no longer being tracked.
+	// A splice locked before the announcement depth still needs the previous funding
+	// watch. Discarded candidates can be removed as soon as the splice locks.
 	for node in [node_a, node_b] {
-		node.chain_source.remove_watched_by_txid(prev_funding_txid);
+		if !defer_announcement {
+			node.chain_source.remove_watched_by_txid(prev_funding_txid);
+		}
 		for txid in expected_discard_txids {
 			node.chain_source.remove_watched_by_txid(*txid);
 		}
@@ -2534,6 +2541,212 @@ enum SpliceStatus {
 	Unconfirmed,
 	Confirmed,
 	Locked,
+}
+
+/// Lock a single-input splice after one confirmation so the previous funding output
+/// can still be spent if the block containing the splice is disconnected.
+#[cfg(test)]
+fn lock_one_conf_splice<'a, 'b, 'c>(
+	nodes: &[Node<'a, 'b, 'c>], channel_id: ChannelId,
+) -> Transaction {
+	let outputs = vec![TxOut {
+		value: Amount::from_sat(10_000),
+		script_pubkey: nodes[0].wallet_source.get_change_script().unwrap(),
+	}];
+	let contribution = initiate_splice_out(&nodes[0], &nodes[1], channel_id, outputs).unwrap();
+	let (splice, _) = splice_channel(&nodes[0], &nodes[1], channel_id, contribution);
+	assert_eq!(splice.input.len(), 1);
+	for node in nodes {
+		mine_transaction(node, &splice);
+	}
+
+	// Both peers can use the new funding before they can announce the channel again.
+	let peer = nodes[1].node.get_our_node_id();
+	let locked = get_event_msg!(nodes[0], MessageSendEvent::SendSpliceLocked, peer);
+	lock_splice(&nodes[0], &nodes[1], &locked, true, &[]);
+	splice
+}
+
+#[test]
+fn test_previous_funding_watches_after_successive_splices() {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut config = test_default_channel_config();
+	config.channel_config.inbound_splice_min_depth = 1;
+	config.channel_config.outbound_splice_min_depth = 1;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (_, _, channel_id, funding) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 0);
+
+	let first = lock_one_conf_splice(&nodes, channel_id);
+	let second = lock_one_conf_splice(&nodes, channel_id);
+	let node = &nodes[0];
+	// Follow a different chain on a restored monitor so the peers can keep using the channel.
+	let (tip, monitor) = <(BlockLocator, ChannelMonitor<_>)>::read(
+		&mut &get_monitor!(node, channel_id).encode()[..],
+		(node.keys_manager, node.keys_manager),
+	)
+	.unwrap();
+	let watches = |tx: &Transaction| {
+		monitor.get_outputs_to_watch().iter().any(|(txid, _)| *txid == tx.compute_txid())
+	};
+	assert_eq!(monitor.get_funding_txo().txid, second.compute_txid());
+	assert!(watches(&funding) && watches(&first) && watches(&second));
+
+	// Only the second splice is reorged out. Its confirmation count must restart
+	// when it confirms again, while the first splice keeps its original height.
+	monitor.transaction_unconfirmed(
+		&second.compute_txid(),
+		node.tx_broadcaster,
+		node.fee_estimator,
+		node.logger,
+	);
+	let relevant = monitor.get_relevant_txids();
+	assert!(relevant.iter().any(|(txid, ..)| *txid == first.compute_txid()));
+	assert!(!relevant.iter().any(|(txid, ..)| *txid == second.compute_txid()));
+	let mut header = create_dummy_header(node.get_block_header(tip.height - 1).block_hash(), 0);
+	monitor.best_block_updated(
+		&header,
+		tip.height,
+		node.tx_broadcaster,
+		node.fee_estimator,
+		node.logger,
+	);
+	for depth in 3..=ANTI_REORG_DELAY + 2 {
+		let height = tip.height + depth - 2;
+		header = create_dummy_header(header.block_hash(), height);
+		let txs = [(0, &second)];
+		let txdata = if depth == 3 { &txs[..] } else { &[] };
+		monitor.block_connected(
+			&header,
+			&txdata,
+			height,
+			node.tx_broadcaster,
+			node.fee_estimator,
+			node.logger,
+		);
+		// The second splice now has two fewer confirmations than the first.
+		assert_eq!(watches(&funding), depth < ANTI_REORG_DELAY);
+		assert_eq!(watches(&first), depth - 2 < ANTI_REORG_DELAY);
+		assert!(watches(&second));
+	}
+	assert!(monitor.release_pending_monitor_events().is_empty());
+}
+
+#[test]
+fn test_revoked_commitment_after_splice_lock() {
+	do_test_revoked_commitment_after_splice_lock(false);
+	do_test_revoked_commitment_after_splice_lock(true);
+}
+
+/// We run this test twice so each node gets a turn sending the payment.
+/// When node 1 is the sender, claiming the penalty must not cause its monitor
+/// to report that the payment failed after it already succeeded.
+#[cfg(test)]
+fn do_test_revoked_commitment_after_splice_lock(reverse_payment: bool) {
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut config = test_default_channel_config();
+	config.channel_config.inbound_splice_min_depth = 1;
+	config.channel_config.outbound_splice_min_depth = 1;
+	let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let (_, _, channel_id, funding) =
+		create_announced_chan_between_nodes_with_value(&nodes, 0, 1, 100_000, 20_000_000);
+
+	// Settling this payment after lock-in revokes the saved commitment and removes
+	// the HTLC from the active funding. The previous commitment still contains it.
+	let (sender, receiver) =
+		if reverse_payment { (&nodes[1], &nodes[0]) } else { (&nodes[0], &nodes[1]) };
+	let (preimage, ..) = route_payment(sender, &[receiver], 5_000_000);
+	let commitment = get_local_commitment_txn!(nodes[0], channel_id).remove(0);
+	check_spends!(&commitment, &funding);
+	let fork = get_monitor!(nodes[0], channel_id).current_best_block();
+	let splice = lock_one_conf_splice(&nodes, channel_id);
+	claim_payment(sender, &[receiver], preimage);
+
+	// After a restart, replace the splice with the old commitment on both monitors.
+	for (idx, node) in nodes.iter().enumerate() {
+		let (_, monitor) = <(BlockLocator, ChannelMonitor<_>)>::read(
+			&mut &get_monitor!(node, channel_id).encode()[..],
+			(node.keys_manager, node.keys_manager),
+		)
+		.unwrap();
+		monitor.blocks_disconnected(
+			fork.clone(),
+			node.tx_broadcaster,
+			node.fee_estimator,
+			node.logger,
+		);
+		let header = create_dummy_header(fork.block_hash, 0);
+		monitor.block_connected(
+			&header,
+			&[(0, &commitment)],
+			fork.height + 1,
+			node.tx_broadcaster,
+			node.fee_estimator,
+			node.logger,
+		);
+		assert_eq!(monitor.get_funding_txo().txid, splice.compute_txid());
+		assert!(matches!(
+			monitor.release_pending_monitor_events().as_slice(),
+			[(_, MonitorEvent::CommitmentTxConfirmed(_))]
+		));
+		if idx == 0 {
+			// The holder must recognize its old commitment and use its saved HTLC sources.
+			assert!(monitor.get_claimable_balances().iter().any(|balance| matches!(
+				balance,
+				Balance::ClaimableAwaitingConfirmations {
+					source: BalanceSource::HolderForceClosed,
+					..
+				}
+			)));
+		} else {
+			// Node 1 can claim both node 0's share and the HTLC as a penalty.
+			// We use `.max()` to identify node 0's output because it is always
+			// the largest in this test.
+			let delayed = commitment.output.iter().map(|o| o.value.to_sat()).max().unwrap();
+			let mut revoked = Vec::new();
+			for balance in monitor.get_claimable_balances() {
+				match balance {
+					Balance::CounterpartyRevokedOutputClaimable { amount_satoshis } => {
+						revoked.push(amount_satoshis)
+					},
+					Balance::ClaimableAwaitingConfirmations {
+						source: BalanceSource::CounterpartyForceClosed,
+						..
+					} => {},
+					other => panic!("Unexpected balance for a revoked commitment: {other:?}"),
+				}
+			}
+			revoked.sort_unstable();
+			assert_eq!(revoked, vec![5_000, delayed]);
+
+			// Once the justice claims confirm, the settled payment must not fail again.
+			let claims = node.tx_broadcaster.txn_broadcast();
+			assert!(!claims.is_empty());
+			for claim in &claims {
+				check_spends!(claim, &commitment);
+			}
+			let txdata = claims.iter().enumerate().collect::<Vec<_>>();
+			let mut tip = header;
+			for depth in 1..=ANTI_REORG_DELAY {
+				let height = fork.height + 1 + depth;
+				tip = create_dummy_header(tip.block_hash(), height);
+				let block_txs = if depth == 1 { &txdata[..] } else { &[] };
+				monitor.block_connected(
+					&tip,
+					&block_txs,
+					height,
+					node.tx_broadcaster,
+					node.fee_estimator,
+					node.logger,
+				);
+			}
+			assert!(monitor.release_pending_monitor_events().is_empty());
+		}
+	}
 }
 
 #[test]
@@ -4463,14 +4676,14 @@ fn do_test_propose_splice_while_disconnected(use_0conf: bool) {
 	expect_channel_ready_event(&nodes[1], &node_id_0);
 	check_added_monitors(&nodes[1], 1);
 
-	// Remove the corresponding outputs and transactions the chain source is watching for the
-	// old funding as it is no longer being tracked.
-	nodes[0]
-		.chain_source
-		.remove_watched_txn_and_outputs(prev_funding_outpoint, prev_funding_script.clone());
-	nodes[1]
-		.chain_source
-		.remove_watched_txn_and_outputs(prev_funding_outpoint, prev_funding_script);
+	// The zero-conf splice has just one confirmation, so both monitors still watch
+	// the previous funding output.
+	if !use_0conf {
+		for node in &nodes {
+			node.chain_source
+				.remove_watched_txn_and_outputs(prev_funding_outpoint, prev_funding_script.clone());
+		}
+	}
 
 	// Sanity check that we can still make a test payment.
 	send_payment(&nodes[0], &[&nodes[1]], 1_000_000);
@@ -7269,7 +7482,6 @@ fn test_monitor_restore_sends_tx_signatures_before_splice_locked() {
 		open_zero_conf_channel_with_value(&nodes[0], &nodes[1], None, initial_channel_value_sat, 0);
 	mine_transaction(&nodes[0], &funding_tx);
 	mine_transaction(&nodes[1], &funding_tx);
-	let prev_funding_txid = funding_tx.compute_txid();
 
 	// Node 1 initiates a splice-in. The shared funding input counts towards the splice
 	// initiator's contributed input value, so node 0 -- contributing nothing -- will send its
@@ -7372,10 +7584,6 @@ fn test_monitor_restore_sends_tx_signatures_before_splice_locked() {
 	check_added_monitors(&nodes[1], 1);
 	let txn = nodes[1].tx_broadcaster.txn_broadcast();
 	assert!(txn.iter().all(|tx| *tx == splice_tx), "{txn:?}");
-
-	// The old funding is no longer tracked once the splice is locked on both sides.
-	nodes[0].chain_source.remove_watched_by_txid(prev_funding_txid);
-	nodes[1].chain_source.remove_watched_by_txid(prev_funding_txid);
 
 	// The channel remains usable over the new funding.
 	send_payment(&nodes[0], &[&nodes[1]], 1_000_000);
@@ -17464,7 +17672,6 @@ fn test_splice_locked_retransmitted_after_tx_signatures_on_reestablish() {
 	mine_transaction(&nodes[1], &funding_tx);
 
 	let prev_funding_outpoint = get_monitor!(nodes[0], channel_id).get_funding_txo();
-	let prev_funding_script = get_monitor!(nodes[0], channel_id).get_funding_script();
 
 	// Node 0 initiates a splice while node 1 contributes nothing. The shared input counts
 	// towards node 0's contributed value, so node 1 contributes strictly less and must be the
@@ -17678,12 +17885,6 @@ fn test_splice_locked_retransmitted_after_tx_signatures_on_reestablish() {
 	// with the channel staying open on both nodes.
 	mine_transaction(&nodes[0], &splice_tx);
 	mine_transaction(&nodes[1], &splice_tx);
-	nodes[0]
-		.chain_source
-		.remove_watched_txn_and_outputs(prev_funding_outpoint, prev_funding_script.clone());
-	nodes[1]
-		.chain_source
-		.remove_watched_txn_and_outputs(prev_funding_outpoint, prev_funding_script);
 	claim_payment(&nodes[0], &[&nodes[1]], payment_preimage);
 }
 
