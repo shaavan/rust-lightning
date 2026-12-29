@@ -7052,14 +7052,21 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 	fn get_initial_counterparty_commitment_signatures<L: Logger>(
 		&self, funding: &FundingScope, logger: &L,
 	) -> Option<(Signature, Vec<Signature>)> {
-		let mut commitment_number = self.counterparty_next_commitment_transaction_number;
-		let mut commitment_point = self.counterparty_next_commitment_point.unwrap();
+		let channel_parameters = &funding.channel_transaction_parameters;
 
-		// Use the previous commitment number and point when splicing since they shouldn't change.
-		if commitment_number != INITIAL_COMMITMENT_NUMBER {
-			commitment_number += 1;
-			commitment_point = self.counterparty_current_commitment_point.unwrap();
-		}
+		let (commitment_number, commitment_point) =
+			if channel_parameters.splice_parent_funding_txid.is_some() {
+				// Use the previous commitment number and point when splicing since they shouldn't change.
+				(
+					self.counterparty_next_commitment_transaction_number + 1,
+					self.counterparty_current_commitment_point.unwrap(),
+				)
+			} else {
+				// Receiving the peer's commitment_signed decrements our stored commitment number.
+				// If we need to resend our signature, we still need the original number and point.
+				// The original point stays in counterparty_next_commitment_point until channel_ready.
+				(INITIAL_COMMITMENT_NUMBER, self.counterparty_next_commitment_point.unwrap())
+			};
 
 		let commitment_data = self.build_commitment_transaction(
 			funding,
@@ -7070,7 +7077,6 @@ impl<SP: SignerProvider> ChannelContext<SP> {
 			logger,
 		);
 		let counterparty_initial_commitment_tx = commitment_data.tx;
-		let channel_parameters = &funding.channel_transaction_parameters;
 		self.holder_signer
 			.sign_counterparty_commitment(
 				channel_parameters,
