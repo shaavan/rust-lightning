@@ -19224,6 +19224,49 @@ mod tests {
 		assert_eq!(commitment_tx_fee, commitment_tx_fee_1_htlc);
 	}
 
+	// A V2 peer may ask us to resend commitment_signed after we receive its signature
+	// but before channel_ready provides the next commitment point.
+	#[test]
+	fn retransmit_initial_commitment_signed_v2_before_channel_ready() {
+		use crate::ln::functional_test_utils::*;
+		use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, MessageSendEvent};
+
+		let chanmon_cfgs = create_chanmon_cfgs(2);
+		let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+		let node_chanmgrs = create_node_chanmgrs(2, &node_cfgs, &[None, None]);
+		let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+		let (opener, acceptor) = (&nodes[0], &nodes[1]);
+		let opener_id = opener.node.get_our_node_id();
+		let acceptor_id = acceptor.node.get_our_node_id();
+
+		// V1 and V2 share initial commitment processing. Use the V1 exchange to obtain
+		// the original signature and advance the commitment number without sending channel_ready.
+		exchange_open_accept_chan(opener, acceptor, 100_000, 0);
+		let (temp_id, tx, _) = create_funding_transaction(opener, &acceptor_id, 100_000, 42);
+		opener.node.funding_transaction_generated(temp_id, acceptor_id, tx).unwrap();
+		let created = get_event_msg!(opener, MessageSendEvent::SendFundingCreated, acceptor_id);
+		acceptor.node.handle_funding_created(opener_id, &created);
+		check_added_monitors(acceptor, 1);
+		expect_channel_pending_event(acceptor, &opener_id);
+		let original = get_event_msg!(acceptor, MessageSendEvent::SendFundingSigned, opener_id);
+
+		let per_peer_lock;
+		let mut peer_state_lock;
+		let chan =
+			get_channel_ref!(acceptor, opener, per_peer_lock, peer_state_lock, original.channel_id)
+				.as_funded_mut()
+				.unwrap();
+		let number = chan.context.counterparty_next_commitment_transaction_number;
+		assert_eq!(number, super::INITIAL_COMMITMENT_NUMBER - 1);
+		assert!(chan.context.counterparty_current_commitment_point.is_none());
+
+		// The V2 retry must sign the same commitment without advancing the number again.
+		let retry =
+			chan.context.get_initial_commitment_signed_v2(&chan.funding, &acceptor.logger).unwrap();
+		assert_eq!(retry.signature, original.signature);
+		assert_eq!(chan.context.counterparty_next_commitment_transaction_number, number);
+	}
+
 	#[test]
 	#[rustfmt::skip]
 	fn channel_reestablish_no_updates() {
